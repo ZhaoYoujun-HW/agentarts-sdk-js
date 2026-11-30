@@ -67,3 +67,5 @@ export {
 export type { CodeLanguage, StsCredentials };
 export { ConcurrencyLimitError } from './runtime/index.js';
 export type { SlotLease } from './runtime/index.js';
+
+export * from './custom-model-provider/index.js';
