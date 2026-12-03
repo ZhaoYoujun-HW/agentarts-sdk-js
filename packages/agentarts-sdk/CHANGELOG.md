@@ -1,5 +1,13 @@
 # @huaweicloud/agentarts-sdk
 
+## 0.0.8
+
+### Patch Changes
+
+- 修复cli命令版本，更新模型管理API
+- Updated dependencies
+  - @huaweicloud/huaweicloud-sdk-agentidentity@0.0.8
+
 ## 0.0.7
 
 ### Patch Changes
