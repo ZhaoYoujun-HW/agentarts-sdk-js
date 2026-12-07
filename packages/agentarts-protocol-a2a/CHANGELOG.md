@@ -1,5 +1,13 @@
 # @huaweicloud/agentarts-protocol-a2a
 
+## 0.0.9
+
+### Patch Changes
+
+- 支持运行时协议独立注销、A2A 与 AG-UI 同端口挂载，以及各协议的认证和额度隔离。
+- Updated dependencies
+  - @huaweicloud/agentarts-sdk@0.0.9
+
 ## 0.0.8
 
 ### Patch Changes
