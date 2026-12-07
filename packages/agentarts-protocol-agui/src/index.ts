@@ -39,12 +39,13 @@ export function createAguiAdapter(options: AguiAdapterOptions): RuntimeProtocol 
   const encoder = new EventEncoder({ accept: 'text/event-stream' });
   return {
     routes: [{ path, methods: ['POST', 'OPTIONS'] }],
+    authentication: { authenticate: options.authenticate, protocol: 'ag-ui' },
     async handle(request: ProtocolRequest, host: ProtocolHost) {
       let cors: Record<string, string> = {};
       try {
         cors = protocolCors(request, origins, ['POST'], ['authorization', 'content-type']);
         if (request.method === 'OPTIONS') return new Response({ statusCode: 204, headers: cors });
-        const principal = await authenticateProtocol(request, options.authenticate);
+        const principal = await authenticateProtocol(request, options.authenticate, undefined, 'ag-ui');
         const raw = await request.json(options.maxBodyBytes, options.bodyTimeoutMs);
         const input = textInput(raw, (message) => host.logger.warn(message));
         requireIdentifier(input.threadId, 'threadId');

@@ -5,7 +5,7 @@ import { jsonRpcHandler, restHandler } from '@a2a-js/sdk/server/express';
 import { A2AService, grpcService } from '@a2a-js/sdk/server/grpc';
 import { ServerCallContext, type ServerCallContextBuilder, type A2ARequestHandler } from '@a2a-js/sdk/server';
 import { A2AError, RequestMalformedError, TaskNotFoundError, TaskNotCancelableError, UnsupportedOperationError, PushNotificationNotSupportedError, ExtensionSupportRequiredError, ContentTypeNotSupportedError } from '@a2a-js/sdk/errors';
-import { authenticateProtocol, makeProtocolRequest, protocolCors, protocolOrigins, ProtocolHttpError, ExecutionError, boundedInteger, type ProtocolAuthenticator, type ExecutionPrincipal } from '@huaweicloud/agentarts-sdk/sdk/runtime';
+import { authenticateProtocol, registerProtocolAuthentication, makeProtocolRequest, protocolCors, protocolOrigins, ProtocolHttpError, ExecutionError, boundedInteger, type ProtocolAuthenticator, type ExecutionPrincipal, type AgentArtsRuntimeApp, type ProtocolRegistration } from '@huaweicloud/agentarts-sdk/sdk/runtime';
 import { A2aAgentEngine, type A2aEngineOptions } from './engine.js';
 import { A2aPushDispatcher, type A2aPushOptions } from './push.js';
 import { normalizeRpc, normalizeSend, normalizePush } from './wire.js';
@@ -52,6 +52,37 @@ function guarded(engine: A2aAgentEngine): A2ARequestHandler {
   } });
 }
 export function createA2aService(options: A2aServiceOptions): A2aService {
+  return createService(options, false);
+}
+
+/** Mount a dedicated A2A HTTP service on the runtime's existing listener. */
+export function mountA2aHttp(
+  runtime: AgentArtsRuntimeApp,
+  options: Omit<A2aServiceOptions, 'runtime'>,
+): ProtocolRegistration {
+  if (options.agentCard.supportedInterfaces.some(endpoint => endpoint.protocolBinding === 'GRPC')) {
+    throw new TypeError('Mounted A2A HTTP cannot advertise a gRPC interface');
+  }
+  const service = createService({ ...options, runtime }, true);
+  try {
+    return runtime.registerHttpProtocol({
+      authentication: { authenticate: options.authenticate, protocol: 'a2a-http' },
+      routes: [
+        { path: options.cardPath ?? '/.well-known/agent-card.json', methods: ['GET', 'OPTIONS'] },
+        { path: options.rpcPath ?? '/a2a', methods: ['POST', 'OPTIONS'] },
+        { path: options.restPath ?? '/a2a/rest', prefix: true, methods: ['GET', 'POST', 'DELETE', 'OPTIONS'] },
+      ],
+      maxRequests: options.maxRequests ?? 64,
+      handleHttp: (request, response) => { service.http(request, response); },
+      shutdown: service.close,
+    });
+  } catch (error) {
+    void service.close().catch(() => {});
+    throw error;
+  }
+}
+
+function createService(options: A2aServiceOptions, mountedHttp: boolean): A2aService {
   const rpcPath = options.rpcPath ?? '/a2a';
   const restPath = options.restPath ?? '/a2a/rest';
   const cardPath = options.cardPath ?? '/.well-known/agent-card.json';
@@ -105,14 +136,18 @@ export function createA2aService(options: A2aServiceOptions): A2aService {
   };
   const app = express();
   app.disable('x-powered-by');
+  if (mountedHttp) app.enable('case sensitive routing');
+  else app.use((req, _res, next) => { void options.runtime.runWithRequestContext(req, next).catch(next); });
   let active = 0;
   let closing = false;
   app.use((req, res, next) => {
-    if (closing || active >= (options.maxRequests ?? 64)) { res.status(503).json({ error: 'SERVICE_CAPACITY' }); return; }
-    active++;
-    let released = false;
-    const release = () => { if (!released) { released = true; active--; } };
-    res.once('finish', release); res.once('close', release);
+    if (closing || (!mountedHttp && active >= (options.maxRequests ?? 64))) { res.status(503).json({ error: 'SERVICE_CAPACITY' }); return; }
+    if (!mountedHttp) {
+      active++;
+      let released = false;
+      const release = () => { if (!released) { released = true; active--; } };
+      res.once('finish', release); res.once('close', release);
+    }
     const controller = new AbortController();
     req.once('aborted', () => controller.abort());
     res.once('close', () => { if (!res.writableFinished) controller.abort(); });
@@ -123,7 +158,7 @@ export function createA2aService(options: A2aServiceOptions): A2aService {
       const cors = protocolCors(request, origins, ['GET', 'POST', 'DELETE'], ['authorization', 'content-type', 'a2a-version', 'a2a-extensions']);
       for (const [key, value] of Object.entries(cors)) res.setHeader(key, value);
       if (req.method === 'OPTIONS') { res.status(204).end(); return; }
-      if (!(options.publicAgentCard && req.path === cardPath && req.method === 'GET')) authenticated.set(req, await authenticateProtocol(request, options.authenticate));
+      if (!(options.publicAgentCard && req.path === cardPath && req.method === 'GET')) authenticated.set(req, await authenticateProtocol(request, options.authenticate, undefined, 'a2a-http'));
       const restWithoutBody = req.path.startsWith(restPath + '/') && /\/(?:tasks\/[^/]+):(?:cancel|subscribe)\/?$/i.test(req.path);
       if (req.method === 'POST' && req.headers['content-length'] !== '0')
         req.body = await request.json(undefined, undefined, restWithoutBody);
@@ -172,12 +207,30 @@ export function createA2aService(options: A2aServiceOptions): A2aService {
     const controller = new AbortController(); call.once('cancelled', () => controller.abort());
     const headers: Record<string, string> = {};
     for (const [key, value] of Object.entries(call.metadata.getMap())) if (typeof value === 'string') headers[key] = value;
-    try { return user(await authenticateProtocol({ headers, signal: controller.signal } as Parameters<typeof authenticateProtocol>[0], options.authenticate)); }
+    try {
+      if (closing) throw new Error('Service is closing');
+      return user(await authenticateProtocol({ headers, signal: controller.signal }, options.authenticate, undefined, 'a2a-http'));
+    }
     catch { throw Object.assign(new Error('Authentication required'), { code: grpc.status.UNAUTHENTICATED }); }
   } });
+  const unregisterAuthentication = !mountedHttp
+    ? registerProtocolAuthentication({ authenticate: options.authenticate, protocol: 'a2a-http' })
+    : undefined;
   let unregister: (() => void) | undefined;
-  const close = async () => { closing = true; await engine.shutdown(); await push?.flush(); unregister?.(); };
-  unregister = options.runtime.onProtocolShutdown(close);
+  let closingPromise: Promise<void> | undefined;
+  const close = () => {
+    closing = true;
+    return closingPromise ??= (async () => {
+      try {
+        await engine.shutdown();
+        await push?.flush();
+      } finally {
+        unregister?.();
+        unregisterAuthentication?.();
+      }
+    })();
+  };
+  if (!mountedHttp) unregister = options.runtime.onProtocolShutdown(close);
   return {
     http: app,
     grpcService: grpcImplementation,

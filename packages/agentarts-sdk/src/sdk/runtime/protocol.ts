@@ -1,4 +1,4 @@
-import type { IncomingHttpHeaders, IncomingMessage } from 'node:http';
+import type { IncomingHttpHeaders, IncomingMessage, ServerResponse } from 'node:http';
 import {
   ExecutionError,
   boundedInteger,
@@ -32,26 +32,80 @@ export interface ProtocolHost {
   readonly logger: Logger;
   acquireSlot(): { release(): void };
 }
+export interface ProtocolRoute {
+  readonly path: string;
+  readonly methods: readonly string[];
+}
+
 export interface RuntimeProtocol {
-  /** Explicit exact paths. No wildcard handlers and no interception of legacy routes. */
-  readonly routes: ReadonlyArray<{ readonly path: string; readonly methods: readonly string[] }>;
+  readonly authentication?: ProtocolAuthentication;
+  readonly routes: readonly ProtocolRoute[];
+  /** Use a per-registration HTTP limit instead of the runtime default pool. */
+  readonly maxRequests?: number;
   handle(request: ProtocolRequest, host: ProtocolHost): Promise<Response>;
   shutdown?(): Promise<void>;
 }
-const authentications = new WeakMap<ProtocolAuthenticator, number>();
+
+/** A native HTTP handler owns the body and response for its registered paths. */
+export interface RuntimeHttpProtocol {
+  readonly authentication?: ProtocolAuthentication;
+  readonly routes: ReadonlyArray<ProtocolRoute & { readonly prefix?: boolean }>;
+  readonly maxRequests: number;
+  handleHttp(request: IncomingMessage, response: ServerResponse): void | Promise<void>;
+  shutdown?(): Promise<void>;
+}
+
+export interface ProtocolRegistration {
+  /** Stop dispatch immediately and wait for protocol and response cleanup. */
+  dispose(): Promise<void>;
+}
+const MAX_PROVIDER_AUTHENTICATIONS = 64;
+const MAX_HTTP_PROTOCOL_AUTHENTICATIONS = MAX_PROVIDER_AUTHENTICATIONS / 2;
+type HttpAuthenticationProtocol = 'a2a-http' | 'ag-ui';
+const authentications = new WeakMap<ProtocolAuthenticator, {
+  total: number;
+  'a2a-http': number;
+  'ag-ui': number;
+}>();
 export type ProtocolAuthenticator = (
   request: Pick<ProtocolRequest, 'headers' | 'signal'>,
 ) => ExecutionPrincipal | null | Promise<ExecutionPrincipal | null>;
+export interface ProtocolAuthentication {
+  readonly authenticate: ProtocolAuthenticator;
+  readonly protocol: HttpAuthenticationProtocol;
+}
+
+const registeredAuthenticators = new WeakMap<ProtocolAuthenticator, { 'a2a-http': number; 'ag-ui': number }>();
+
+/** Reserve provider capacity when both protocol families are registered. */
+export function registerProtocolAuthentication({ authenticate, protocol }: ProtocolAuthentication): () => void {
+  const registered = registeredAuthenticators.get(authenticate) ?? { 'a2a-http': 0, 'ag-ui': 0 };
+  registered[protocol]++;
+  registeredAuthenticators.set(authenticate, registered);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    registered[protocol]--;
+    if (!registered['a2a-http'] && !registered['ag-ui']) registeredAuthenticators.delete(authenticate);
+  };
+}
+
 /** Auth providers verify credentials; identity is never inferred from JSON or tenant query fields. */
 export async function authenticateProtocol(
-  request: ProtocolRequest,
+  request: Pick<ProtocolRequest, 'headers' | 'signal'>,
   authenticate: ProtocolAuthenticator,
   timeoutMs = 5000,
+  protocol?: HttpAuthenticationProtocol,
 ): Promise<ExecutionPrincipal> {
   boundedInteger(timeoutMs, 'authentication timeout', 2147483647);
   if (request.signal.aborted)
     throw new ProtocolHttpError(408, 'REQUEST_ABORTED', 'Request aborted');
-  if ((authentications.get(authenticate) ?? 0) >= 64)
+  const pending = authentications.get(authenticate) ?? { total: 0, 'a2a-http': 0, 'ag-ui': 0 };
+  const registered = registeredAuthenticators.get(authenticate);
+  const shared = registered && registered['a2a-http'] > 0 && registered['ag-ui'] > 0;
+  if (pending.total >= MAX_PROVIDER_AUTHENTICATIONS ||
+      (shared && protocol !== undefined && pending[protocol] >= MAX_HTTP_PROTOCOL_AUTHENTICATIONS))
     throw new ProtocolHttpError(503, 'AUTHENTICATION_CAPACITY', 'Authentication capacity reached');
   const controller = new AbortController();
   const abort = () => controller.abort();
@@ -67,7 +121,9 @@ export async function authenticateProtocol(
         reject(new ProtocolHttpError(401, 'UNAUTHENTICATED', 'Authentication failed'));
       }, timeoutMs);
     });
-    authentications.set(authenticate, (authentications.get(authenticate) ?? 0) + 1);
+    pending.total++;
+    if (protocol !== undefined) pending[protocol]++;
+    authentications.set(authenticate, pending);
     const operation = Promise.resolve()
       .then(async () => {
         if (controller.signal.aborted)
@@ -89,9 +145,11 @@ export async function authenticateProtocol(
         }
       })
       .finally(() => {
-        const pending = (authentications.get(authenticate) ?? 1) - 1;
-        if (pending) authentications.set(authenticate, pending);
-        else authentications.delete(authenticate);
+        // A timed-out or aborted request still occupies capacity until the
+        // provider's operation actually settles.
+        pending.total--;
+        if (protocol !== undefined) pending[protocol]--;
+        if (pending.total === 0) authentications.delete(authenticate);
       });
     const principal = await Promise.race([operation, timeout]);
     if (!principal) throw new ProtocolHttpError(401, 'UNAUTHENTICATED', 'Authentication required');
