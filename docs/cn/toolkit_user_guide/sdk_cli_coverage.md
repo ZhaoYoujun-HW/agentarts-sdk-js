@@ -11,7 +11,7 @@ CLI 只处理参数、交互确认、文件输入输出和展示；Operations �
 | --- | --- | --- | --- |
 | memory | MemoryClient（19 个业务方法） | operations/memory | 空间 5 个既有命令 + 14 个数据面命令；status 为详情展示 |
 | gateway | GatewayClient（10 个业务方法） | operations/gateway | 既有 10 个命令全部接入 Operations |
-| runtime | RuntimeClient（17 个业务方法）及 LocalRuntimeClient | operations/runtime | 保留 6 个云端会话/调用命令与顶层部署、invoke、destroy；新增 11 个资源命令和本地 ping |
+| runtime | RuntimeClient 及 LocalRuntimeClient | operations/runtime | 支持资源管理、云端会话与调用、顶层部署和本地 ping，Managed Agent 对话提供发送消息、中断和查询历史三个命令 |
 | identity | IdentityClient（18 个业务方法） | operations/identity | 新增 18 个命令 |
 | browser | Browser（38 个业务操作） | operations/browser | 新增资源、Profile、会话及自动化命令 |
 | code-interpreter | CodeInterpreter（17 个业务方法） | operations/code-interpreter | 新增资源、会话、代码执行及文件操作命令 |
@@ -184,6 +184,9 @@ pnpm cli code-interpreter execute-code my-tool SESSION_ID --code 'print(1 + 1)'
 | gateway.updateGatewayTarget | `agentarts gateway update-target` |
 | gateway.deleteGatewayTarget | `agentarts gateway delete-target` |
 | runtime.invokeAgent | `agentarts runtime invoke` |
+| runtime.invokeChat | `agentarts runtime invoke-chat` |
+| runtime.invokeChatInterrupt | `agentarts runtime invoke-chat-interrupt` |
+| runtime.showChatHistory | `agentarts runtime show-chat-history` |
 | runtime.execCommand | `agentarts runtime exec-command` |
 | runtime.uploadFiles | `agentarts runtime upload-files` |
 | runtime.downloadFiles | `agentarts runtime download-files` |
@@ -191,6 +194,10 @@ pnpm cli code-interpreter execute-code my-tool SESSION_ID --code 'print(1 + 1)'
 | runtime.stopSession | `agentarts runtime stop-session` |
 
 LocalRuntimeClient.invokeAgent 由顶层 invoke --mode local 对应。运行时部署相关复合逻辑继续经过原 operations/runtime。
+
+Managed Agent 对话命令共用 `--runtime-name`、`--session-id`，数据面地址可由 `--data-endpoint` 或 `AGENTARTS_RUNTIME_DATA_ENDPOINT` 指定。发送消息时传 `--body '{"query":"你好"}'`，中断时可传 `--body '{"intent":"pause"}'`，查询历史时可传 `--options '{"pageIdx":2}'`。对话和历史命令在流结束后按接收顺序输出 JSON 事件数组。
+
+Bearer 鉴权可通过 `--request-file` 读取含 `options.bearerToken` 的本地 JSON 文件。省略 Bearer 时，命令使用 SDK 的 IAM 凭据与 V11 签名，区域可通过 `--region` 指定。
 
 ## 不单独生成云端命令的 SDK 表面
 

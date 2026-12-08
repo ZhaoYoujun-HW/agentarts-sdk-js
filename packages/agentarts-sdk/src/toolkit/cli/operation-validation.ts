@@ -57,6 +57,7 @@ const agentOptions: Schema = {
   lifecycleConfig: 'object',
   extra: 'object',
 };
+const chatOptions: Schema = { bearerToken: 'string', userId: 'string', timeout: 'number' };
 const identityOptions: Record<string, { schema: Schema; required: string[] }> = {
   getResourceApiKey: {
     schema: { providerName: 'string', workloadAccessToken: 'string' },
@@ -124,6 +125,9 @@ export function validateStructuredArguments(
       getAgents: { agentName: 'string', limit: 'number', offset: 'number', extra: 'object' },
       createAgentEndpoint: { endpointType: 'string', config: 'object', extra: 'object' },
       updateAgentEndpoint: { config: 'object', extra: 'object' },
+      invokeChat: chatOptions,
+      invokeChatInterrupt: chatOptions,
+      showChatHistory: { ...chatOptions, pageIdx: 'number' },
       pingAgent: {
         bearerToken: 'string',
         endpoint: 'string',
