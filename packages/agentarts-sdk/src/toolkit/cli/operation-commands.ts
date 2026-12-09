@@ -24,6 +24,8 @@ export interface OperationCommand {
   fields: OperationField[];
   destructive: boolean;
   session: boolean;
+  /** Allow a runtime data-plane endpoint override for this operation. */
+  dataEndpoint?: boolean;
   /** Explicit name/session positional context, kept separate from SDK method arguments. */
   sessionPositionals?: boolean;
   /** Accept historic resource-first tokens when session context is supplied explicitly. */
@@ -151,9 +153,10 @@ export function registerOperationCommands(
         `[options] ${positionalFields.map((field) => (field.required || field.cliRequired ? `<${field.key}>` : `[${field.key}]`)).join(' ')}`,
       );
     for (const field of definition.fields) {
+      const jsonFormat = field.key === 'body' ? 'JSON request body' : 'JSON, SDK camelCase fields';
       command.option(
         `--${field.flag} <value>`,
-        `${field.positional ? `Compatibility alias for <${field.key}>. ` : field.required || field.cliRequired ? 'Required. ' : ''}${field.key}${['object', 'array'].includes(field.kind) ? ' (JSON, SDK camelCase fields)' : ` (${field.kind})`}`,
+        `${field.positional ? `Compatibility alias for <${field.key}>. ` : field.required || field.cliRequired ? 'Required. ' : ''}${field.key} (${['object', 'array'].includes(field.kind) ? jsonFormat : field.kind})`,
       );
     }
     const local = group.name() === 'runtime' && definition.method === 'pingAgent';
@@ -161,6 +164,9 @@ export function registerOperationCommands(
       command.option('-r, --region <region>', 'Region (defaults to SDK environment)');
     if (['browser', 'code-interpreter', 'swr'].includes(group.name())) {
       command.option('--data-endpoint <url>', 'Override sandbox data endpoint / SWR endpoint');
+    }
+    if (definition.dataEndpoint) {
+      command.option('--data-endpoint <url>', 'Override the runtime data-plane endpoint');
     }
     if (['browser', 'code-interpreter'].includes(group.name())) {
       command.option(

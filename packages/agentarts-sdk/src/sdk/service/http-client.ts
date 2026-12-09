@@ -154,17 +154,23 @@ export class RequestResult {
   /**
    * Iterate over raw byte chunks.
    *
-   * Only valid for streaming results.
+   * Only valid for streaming results. Aborting the signal cancels a pending read.
    */
-  async *iterBytes(): AsyncGenerator<Uint8Array> {
+  async *iterBytes(signal?: AbortSignal): AsyncGenerator<Uint8Array> {
     if (!this.streaming || !this._rawResponse?.body) {
       throw new Error('iterBytes() is only available for streaming results');
     }
     const reader = this._rawResponse.body.getReader();
+    // The reader owns the stream lock while read() is pending.
+    const cancelRead = () => {
+      void reader.cancel().catch(() => undefined);
+    };
+    signal?.addEventListener('abort', cancelRead, { once: true });
     try {
+      if (signal?.aborted) cancelRead();
       for (;;) {
         const { done, value } = await reader.read();
-        if (done) {
+        if (done || signal?.aborted) {
           break;
         }
         if (value && value.length > 0) {
@@ -172,6 +178,7 @@ export class RequestResult {
         }
       }
     } finally {
+      signal?.removeEventListener('abort', cancelRead);
       reader.releaseLock();
     }
   }

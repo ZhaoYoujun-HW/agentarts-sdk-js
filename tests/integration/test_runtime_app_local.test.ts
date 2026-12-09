@@ -122,11 +122,21 @@ describe('runtime app (local, no credentials)', () => {
     });
   });
 
-  it('POST /invocations without an entrypoint returns 404', async () => {
+  it('treats the bare invocation route as unknown until an entrypoint is registered', async () => {
     const app = new AgentArtsRuntimeApp();
     await withLocalApp(app, async ({ baseUrl }) => {
-      const response = await invoke(baseUrl, { message: 'hi' });
-      expect(response.status).toBe(404);
+      const unknown = await fetch(baseUrl + '/unknown');
+      expect(unknown.status).toBe(404);
+      const missingBody = await unknown.text();
+      for (const init of [{ method: 'GET' }, { method: 'POST', body: 'invalid json' }]) {
+        const response = await fetch(baseUrl + '/invocations', init);
+        expect(response.status).toBe(404);
+        expect(await response.text()).toBe(missingBody);
+      }
+      expect((await fetch(baseUrl + '/ping')).status).toBe(200);
+      app.entrypoint(() => ({ ready: true }));
+      expect((await fetch(baseUrl + '/invocations')).status).toBe(405);
+      expect(await (await invoke(baseUrl, {})).json()).toEqual({ ready: true });
     });
   });
 

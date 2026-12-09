@@ -1,0 +1,254 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import { APIException, RuntimeClient, SignMode } from '@huaweicloud/agentarts-sdk/sdk/service';
+
+const endpoint = 'https://runtime.example.test';
+const runtime = 'managed-demo';
+const session = 'conversation_1';
+const chatUrl = `${endpoint}/runtimes/${runtime}/invocations/v1/chat`;
+const client = new RuntimeClient({ dataEndpoint: endpoint, accessToken: 'client-token' });
+
+function serve(response: Response) {
+  const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(response);
+  vi.stubGlobal('fetch', fetch);
+  return fetch;
+}
+
+function sse(text: string): Response {
+  return new Response(text, { headers: { 'Content-Type': 'text/event-stream; charset=utf-8' } });
+}
+
+async function collect<T>(events: AsyncIterable<T>): Promise<T[]> {
+  const result: T[] = [];
+  for await (const event of events) result.push(event);
+  return result;
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+});
+
+describe('Managed Agent dialogue', () => {
+  it('sends the configured chat request and decodes named events across UTF-8 byte boundaries', async () => {
+    const wire = [
+      ': connection ready',
+      '',
+      'event: web.response',
+      'data:{"accepted":true}',
+      '',
+      'id: req-1',
+      'event: chat.delta',
+      'data: {"content":',
+      'data: "你好"}',
+      '',
+      'id: req-1',
+      'event: chat.final',
+      'data: {"content":"","is_complete":true}',
+      '',
+      '',
+    ].join('\r\n');
+    const bytes = new TextEncoder().encode(wire);
+    const response = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const byte of bytes) controller.enqueue(Uint8Array.of(byte));
+        controller.close();
+      },
+    });
+    const fetch = serve(
+      new Response(response, { headers: { 'Content-Type': 'text/event-stream' } }),
+    );
+    const timeout = vi.spyOn(AbortSignal, 'timeout');
+    const body = { query: 'read the file', project_dir: '/work', skills: ['summary'] };
+    const replies = await client.invokeChat(runtime, session, body, {
+      bearerToken: 'override',
+      userId: 'user_1',
+      timeout: 7,
+    });
+
+    const [url, init] = fetch.mock.calls[0]!;
+    expect(String(url)).toBe(`${chatUrl}/completions`);
+    expect(init?.method).toBe('POST');
+    expect(JSON.parse(String(init?.body))).toEqual(body);
+    const headers = new Headers(init?.headers);
+    expect(headers.get('authorization')).toBe('Bearer override');
+    expect(headers.get('x-hw-agentarts-session-id')).toBe(session);
+    expect(headers.get('x-hw-agentgateway-user-id')).toBe('user_1');
+    expect(timeout).toHaveBeenCalledWith(7000);
+    expect(await collect(replies)).toEqual([
+      { event: 'web.response', data: { accepted: true } },
+      { id: 'req-1', event: 'chat.delta', data: { content: '你好' } },
+      { id: 'req-1', event: 'chat.final', data: { content: '', is_complete: true } },
+    ]);
+  });
+
+  it('resumes a question through completions and preserves an in-band chat error', async () => {
+    const fetch = serve(sse('id: req-2\nevent: chat.error\ndata: {"error":"runtime error"}\n\n'));
+    const body = {
+      request_id: 'req-1',
+      source: 'ask_user_interrupt',
+      status: 'answered',
+      answers: [{ selected_options: ['Option A'] }],
+    } satisfies Parameters<RuntimeClient['invokeChat']>[2];
+    const events = await client.invokeChat(runtime, session, body);
+    const [url, init] = fetch.mock.calls[0]!;
+    expect(String(url)).toBe(`${chatUrl}/completions`);
+    expect(JSON.parse(String(init?.body))).toEqual(body);
+    expect(new Headers(init?.headers).get('authorization')).toBe('Bearer client-token');
+    expect(await collect(events)).toEqual([
+      { id: 'req-2', event: 'chat.error', data: { error: 'runtime error' } },
+    ]);
+  });
+
+  it('delivers an event while the response is open and cancels the reader on early exit', async () => {
+    const cancel = vi.fn();
+    const wire = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          new TextEncoder().encode('event: chat.delta\ndata: {"content":"first"}\n\n'),
+        );
+      },
+      cancel,
+    });
+    serve(new Response(wire, { headers: { 'Content-Type': 'text/event-stream' } }));
+    const events = await client.invokeChat(runtime, session, { query: 'test' });
+    for await (const event of events) {
+      expect(event.event).toBe('chat.delta');
+      break;
+    }
+    expect(cancel).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['cancel', 'supplement', 'pause', 'resume'] as const)(
+    'sends interrupt intent %s and returns the result',
+    async (intent) => {
+      const success = intent !== 'pause';
+      const result = {
+        request_id: 'req-1',
+        ok: success,
+        data: {
+          result: {
+            intent,
+            event_type: 'chat.interrupt_result',
+            success,
+            message: success ? 'Applied' : 'Task already ended',
+          },
+        },
+      };
+      const fetch = serve(Response.json(result));
+      expect(await client.invokeChatInterrupt(runtime, session, { intent })).toEqual(result);
+      const [url, init] = fetch.mock.calls[0]!;
+      expect(String(url)).toBe(`${chatUrl}/interrupt`);
+      expect(init?.method).toBe('POST');
+      expect(JSON.parse(String(init?.body))).toEqual({ intent });
+      expect(new Headers(init?.headers).get('x-hw-agentarts-session-id')).toBe(session);
+    },
+  );
+
+  it('supports the default cancel intent without requiring a request body', async () => {
+    const result = { request_id: 'req-1', ok: true };
+    const fetch = serve(Response.json(result));
+    expect(await client.invokeChatInterrupt(runtime, session)).toEqual(result);
+    const body = fetch.mock.calls[0]![1]?.body;
+    expect(body ? (JSON.parse(String(body)).intent ?? 'cancel') : 'cancel').toBe('cancel');
+  });
+
+  it('uses the same path when the gateway endpoint ends in a slash', async () => {
+    const fetch = serve(Response.json({ ok: true, request_id: 'r1' }));
+    const gateway = new RuntimeClient({ dataEndpoint: `${endpoint}/`, accessToken: 'token' });
+    await gateway.invokeChatInterrupt(runtime, session);
+    expect(String(fetch.mock.calls[0]![0])).toBe(`${chatUrl}/interrupt`);
+  });
+
+  it('rejects mixed V11 and bearer credentials before signing or sending', async () => {
+    const fetch = serve(sse(''));
+    const config = { dataEndpoint: endpoint, signMode: SignMode.V11_HMAC_SHA256 };
+    const signed = new RuntimeClient(config);
+    const mixed = new RuntimeClient({ ...config, accessToken: 'client-token' });
+    await expect(
+      signed.showChatHistory(runtime, session, { bearerToken: 'override' }),
+    ).rejects.toThrow(/bearer.*V11/i);
+    await expect(mixed.invokeChat(runtime, session, { query: 'test' })).rejects.toThrow(
+      /bearer.*V11/i,
+    );
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('requests a history page with signed IAM headers and preserves the completion marker', async () => {
+    vi.stubEnv('HUAWEICLOUD_SDK_AK', 'example-ak');
+    vi.stubEnv('HUAWEICLOUD_SDK_SK', 'example-sk');
+    vi.stubEnv('HUAWEICLOUD_SDK_PROJECT_ID', 'example-project');
+    vi.stubEnv('HUAWEICLOUD_SDK_IDP_ID', undefined);
+    vi.stubEnv('HUAWEICLOUD_SDK_SECURITY_TOKEN', 'example-session-token');
+    const signed = new RuntimeClient({
+      dataEndpoint: endpoint,
+      signMode: SignMode.V11_HMAC_SHA256,
+      regionId: 'cn-southwest-2',
+    });
+    const message = { message: { role: 'user', content: 'test' }, page_idx: 2, total_pages: 2 };
+    const done = { status: 'done', page_idx: 2, total_pages: 2 };
+    const fetch = serve(
+      sse(
+        [message, done]
+          .map((data) => `id: req-1\nevent: history.message\ndata: ${JSON.stringify(data)}\n\n`)
+          .join(''),
+      ),
+    );
+    const events = await signed.showChatHistory(runtime, session, { pageIdx: 2 });
+    const [url, init] = fetch.mock.calls[0]!;
+    expect(String(url)).toBe(`${chatUrl}/history?page_idx=2`);
+    expect(init?.method).toBe('GET');
+    expect(init?.body == null).toBe(true);
+    const headers = new Headers(init?.headers);
+    expect(headers.get('authorization')).toMatch(/^V11-HMAC-SHA256 Credential=example-ak\//);
+    expect(headers.get('x-sdk-date')).toMatch(/^\d{8}T\d{6}Z$/);
+    expect(headers.get('x-sdk-content-sha256')).toBe('UNSIGNED-PAYLOAD');
+    expect(headers.get('x-security-token')).toBe('example-session-token');
+    expect(headers.get('x-hw-agentarts-session-id')).toBe(session);
+    expect(await collect(events)).toEqual(
+      [message, done].map((data) => ({ id: 'req-1', event: 'history.message', data })),
+    );
+  });
+
+  it.each([
+    {
+      code: 401,
+      message: 'Authentication failed!',
+      invoke: () => client.invokeChat(runtime, session, { query: 'test' }),
+    },
+    {
+      code: 404,
+      message: 'No matching policy found',
+      invoke: () => client.invokeChatInterrupt(runtime, session),
+    },
+    {
+      code: 500,
+      message: 'Internal Error!',
+      invoke: () => client.showChatHistory(runtime, session),
+    },
+  ])('propagates HTTP $code and the service error message', async ({ code, message, invoke }) => {
+    serve(Response.json({ code, message }, { status: code }));
+    const call = invoke();
+    await expect(call).rejects.toBeInstanceOf(APIException);
+    await expect(call).rejects.toMatchObject({
+      statusCode: code,
+      errorCode: String(code),
+      errorMsg: message,
+    });
+    await expect(call).rejects.toThrow(String(code));
+    await expect(call).rejects.toThrow(message);
+  });
+
+  it('rejects invalid runtime names, session or user IDs, and page indexes before transport', async () => {
+    const fetch = serve(sse(''));
+    await expect(client.invokeChat('bad/path', session, { query: 'test' })).rejects.toThrow();
+    await expect(client.invokeChatInterrupt(runtime, 'invalid space')).rejects.toThrow();
+    await expect(
+      client.showChatHistory(runtime, session, { userId: 'invalid space' }),
+    ).rejects.toThrow();
+    for (const pageIdx of [0, 1.5, 10001]) {
+      await expect(client.showChatHistory(runtime, session, { pageIdx })).rejects.toThrow();
+    }
+    expect(fetch).not.toHaveBeenCalled();
+  });
+});

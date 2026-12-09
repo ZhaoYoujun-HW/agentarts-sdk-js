@@ -18,6 +18,7 @@ const PACKAGES = [
   ['agentarts-sdk', '@huaweicloud/agentarts-sdk'],
   ['agentarts-protocol-a2a', '@huaweicloud/agentarts-protocol-a2a'],
   ['agentarts-protocol-agui', '@huaweicloud/agentarts-protocol-agui'],
+  ['agentarts-protocol-managed-chat', '@huaweicloud/agentarts-protocol-managed-chat'],
 ] as const;
 const PACKAGE_NAMES = PACKAGES.map(([, name]) => name);
 
@@ -26,7 +27,7 @@ afterEach(() => {
   for (const path of fixtures.splice(0)) rmSync(path, { recursive: true, force: true });
 });
 
-/** Build a fake repository root with the four publishable manifests. */
+/** Build a fake repository root with the five publishable manifests. */
 function fixture(overrides: Record<string, string> = {}) {
   const path = mkdtempSync(join(tmpdir(), 'agentarts-publish-'));
   fixtures.push(path);
@@ -71,6 +72,7 @@ it('resolves the version of every published package and writes workflow outputs'
   expect(values.get('identity_version')).toBe('0.0.5');
   expect(values.get('a2a_version')).toBe('0.0.5');
   expect(values.get('agui_version')).toBe('0.0.5');
+  expect(values.get('managed_chat_version')).toBe('0.0.5');
   expect(values.get('tag')).toBe('v0.0.5');
   expect(values.get('dry_run')).toBe('false');
   for (const name of PACKAGE_NAMES) expect(result.stdout).toContain(`${name}@0.0.5`);
@@ -154,13 +156,13 @@ function calls(source: string, command: string) {
   );
 }
 
-it('publishes all four packages without inter-package dependency gates', () => {
+it('publishes all publishable packages without inter-package dependency gates', () => {
   const publish = publishStep();
   expect(calls(publish.run, 'publish_package')).toEqual(PACKAGE_NAMES);
   // 包与包之间不做先后判断：不等待其他包出现在 registry 上，也不用 peer 依赖做门禁。
   expect(publish.run).not.toContain('ensure_available');
   expect(publish.run).not.toMatch(/npm view [^\n]*\n\s*sleep/);
-  for (const key of ['SDK_VERSION', 'IDENTITY_VERSION', 'A2A_VERSION', 'AGUI_VERSION']) {
+  for (const key of ['SDK_VERSION', 'IDENTITY_VERSION', 'A2A_VERSION', 'AGUI_VERSION', 'MANAGED_CHAT_VERSION']) {
     expect(publish.env[key]).toBe(`\${{ needs.verify.outputs.${key.toLowerCase()} }}`);
   }
 });
@@ -187,15 +189,25 @@ it('exposes every resolved version to the publish job', () => {
     'node scripts/publish-meta.mjs',
   );
   expect(Object.keys(workflow().jobs.verify.outputs).sort()).toEqual(
-    ['agui_version', 'a2a_version', 'dry_run', 'identity_version', 'sdk_version'].sort(),
+    ['agui_version', 'a2a_version', 'dry_run', 'identity_version', 'managed_chat_version', 'sdk_version'].sort(),
   );
 });
 
 it('ships README and LICENSE in the protocol package tarballs', () => {
-  for (const directory of ['agentarts-protocol-a2a', 'agentarts-protocol-agui']) {
+  for (const directory of ['agentarts-protocol-a2a', 'agentarts-protocol-agui', 'agentarts-protocol-managed-chat']) {
     const manifest = JSON.parse(
       readFileSync(join(root, 'packages', directory, 'package.json'), 'utf8'),
     );
     expect(manifest.files).toEqual(expect.arrayContaining(['dist', 'README.md', 'LICENSE']));
   }
+});
+
+it.each([
+  ['agentarts-sdk', '@types/ws'],
+  ['agentarts-protocol-a2a', '@types/express'],
+])('%s installs %s for its public declarations', (directory, types) => {
+  const manifest = JSON.parse(
+    readFileSync(join(root, 'packages', directory, 'package.json'), 'utf8'),
+  );
+  expect(manifest.dependencies[types]).toBeTypeOf('string');
 });

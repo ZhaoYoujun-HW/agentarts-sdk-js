@@ -31,7 +31,7 @@
  * const health = await localClient.pingAgent();
  * ```
  *
- * Streaming responses (`text/event-stream`, `application/x-ndjson`) are exposed
+ * Generic runtime streaming responses (`text/event-stream`, `application/x-ndjson`) are exposed
  * as `AsyncGenerator<string>` instead of Python's `Iterator[str]`; use
  * `for await (const event of result)` to consume them.
  */
@@ -46,12 +46,21 @@ import { getLogger } from '../utils/logging.js';
 import { appendQueryParams } from '../utils/query.js';
 import { buildUserAgent } from '../utils/user-agent.js';
 import {
+  APIException,
   BaseHTTPClient,
   RequestConfig,
   RequestResult,
   SignMode,
   type RequestOptions,
 } from './http-client.js';
+import type {
+  ManagedAgentChatEvent,
+  ManagedAgentChatRequest,
+  ManagedAgentHistoryEvent,
+  ManagedAgentInterruptRequest,
+  ManagedAgentInterruptResponse,
+} from './managed-agent-chat-types.js';
+import { parseManagedAgentStream } from './managed-agent-stream.js';
 
 const log = getLogger('sdk.service.runtime_client');
 
@@ -537,6 +546,14 @@ export interface InvokeAgentOptions {
   customPath?: string | null;
 }
 
+/** Authentication, user identity and timeout (seconds) for Managed Agent calls. */
+export type ManagedAgentChatOptions = Pick<InvokeAgentOptions, 'bearerToken' | 'userId' | 'timeout'>;
+
+export interface ManagedAgentHistoryOptions extends ManagedAgentChatOptions {
+  /** One-based page number (1–10000). The service defaults to page 1. */
+  pageIdx?: number;
+}
+
 /** Options for {@link RuntimeClient.execCommand}. */
 export interface ExecCommandOptions {
   /**
@@ -673,7 +690,7 @@ export class RuntimeClient {
    */
   constructor(options: RuntimeClientOptions = {}) {
     this._controlBase = options.controlEndpoint || getControlPlaneEndpoint();
-    this._dataBase = options.dataEndpoint || getRuntimeDataPlaneEndpoint();
+    this._dataBase = (options.dataEndpoint || getRuntimeDataPlaneEndpoint()).replace(/\/+$/, '');
     this._timeout = options.timeout ?? 30.0;
     this._verifySsl = options.verifySsl ?? true;
     this._accessToken = options.accessToken ?? null;
@@ -1216,6 +1233,110 @@ export class RuntimeClient {
     });
 
     return this._dispatchResponse(result, 'invoke_agent');
+  }
+
+  /** Start a turn or answer an agent question. Consume the SSE frames with `for await`. */
+  async invokeChat(
+    runtimeName: string,
+    sessionId: string,
+    body: ManagedAgentChatRequest,
+    options: ManagedAgentChatOptions = {},
+  ): Promise<AsyncGenerator<ManagedAgentChatEvent>> {
+    if (!body) {
+      throw new TypeError('invokeChat requires a chat request body');
+    }
+    const result = await this._managedChatRequest(runtimeName, sessionId, 'completions', options, {
+      json: body,
+    });
+    return parseManagedAgentStream<ManagedAgentChatEvent>(result);
+  }
+
+  /** Control the current turn. Omitting the body requests the default cancel operation. */
+  async invokeChatInterrupt(
+    runtimeName: string,
+    sessionId: string,
+    body?: ManagedAgentInterruptRequest,
+    options: ManagedAgentChatOptions = {},
+  ): Promise<ManagedAgentInterruptResponse> {
+    const result = await this._managedChatRequest(runtimeName, sessionId, 'interrupt', options, {
+      json: body,
+    });
+    if (typeof result.data?.ok !== 'boolean' || typeof result.data?.request_id !== 'string') {
+      throw new Error('Invalid Managed Agent interrupt response: expected request_id and ok');
+    }
+    return result.data;
+  }
+
+  /** Stream one page of history, including its final history.message status frame. */
+  async showChatHistory(
+    runtimeName: string,
+    sessionId: string,
+    options: ManagedAgentHistoryOptions = {},
+  ): Promise<AsyncGenerator<ManagedAgentHistoryEvent>> {
+    const { pageIdx } = options;
+    if (pageIdx !== undefined && (!Number.isInteger(pageIdx) || pageIdx < 1 || pageIdx > 10000)) {
+      throw new RangeError('pageIdx must be an integer between 1 and 10000');
+    }
+    const result = await this._managedChatRequest(runtimeName, sessionId, 'history', options, {
+      params: pageIdx === undefined ? undefined : { page_idx: pageIdx },
+    });
+    return parseManagedAgentStream<ManagedAgentHistoryEvent>(result);
+  }
+
+  private async _managedChatRequest(
+    runtimeName: string,
+    sessionId: string,
+    action: 'completions' | 'interrupt' | 'history',
+    options: ManagedAgentChatOptions,
+    request: RequestOptions,
+  ): Promise<RequestResult> {
+    if (typeof runtimeName !== 'string' || !/^[a-z][a-z0-9-]{0,46}[a-z0-9]$/.test(runtimeName)) {
+      throw new TypeError('Invalid Managed Agent runtimeName (expected a 2–48 character runtime name)');
+    }
+    if (typeof sessionId !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(sessionId)) {
+      throw new TypeError('Invalid Managed Agent sessionId');
+    }
+    const stream = action !== 'interrupt';
+    const headers: Record<string, string> = {
+      [SESSION_HEADER]: sessionId,
+      Accept: stream ? 'text/event-stream' : 'application/json',
+    };
+    if (options.userId != null) {
+      if (typeof options.userId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(options.userId)) {
+        throw new TypeError('Invalid Managed Agent userId');
+      }
+      headers[USER_ID_HEADER] = options.userId;
+    }
+    if (!this._dataBase) {
+      throw new Error('Managed Agent calls require dataEndpoint or AGENTARTS_RUNTIME_DATA_ENDPOINT');
+    }
+    const token = options.bearerToken ?? this._accessToken;
+    if (this._signMode === SignMode.V11_HMAC_SHA256) {
+      if (token) throw new TypeError('Bearer credentials cannot be combined with IAM V11 signing');
+    } else {
+      if (!token) throw new Error('Managed Agent calls require a bearer token or IAM V11 signing');
+      headers.Authorization = `Bearer ${token}`;
+    }
+
+    const path = `/runtimes/${runtimeName}/invocations/v1/chat/${action}`;
+    const result = await this._data(action === 'history' ? 'GET' : 'POST', path, {
+      ...request,
+      headers,
+      timeout: options.timeout ?? (action === 'completions' ? 900 : this._timeout),
+    });
+    if (!result.success) {
+      result.close();
+      throw new APIException(
+        result.statusCode,
+        String(result.data?.code ?? result.statusCode),
+        result.error ?? `Managed Agent ${action} request failed`,
+      );
+    }
+    if (stream ? !result.streaming || !RuntimeClient._isStreamResponse(result) : result.streaming) {
+      result.close();
+      throw new Error(`Managed Agent ${action} expected ${headers.Accept}`);
+    }
+    return result;
   }
 
   /**

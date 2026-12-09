@@ -414,6 +414,7 @@ pnpm cli memory search-memories SPACE_ID --query '出行偏好' \
 ## Documentation
 
 - [SDK 使用指南](docs/cn/sdk_user_guide/) - Runtime、Memory、Code Interpreter、Gateway、Agent Identity
+- [Managed Agent 对话接口](docs/cn/sdk_user_guide/managed_agent_chat.md) - 发起对话、控制当前执行和读取历史
 - [CLI 使用指南](docs/cn/toolkit_user_guide/) - init、config、deploy、invoke、destroy、dev、runtime、gateway
 - [移植约定](PORTING.md) - Python → TypeScript 的命名/目录/行为约定
 

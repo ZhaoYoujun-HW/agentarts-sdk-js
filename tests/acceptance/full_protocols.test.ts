@@ -3,7 +3,7 @@ import { mkdtemp, rm, readFile, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { generateKeyPairSync, createHash } from 'node:crypto';
-import { createServer, type Server } from 'node:http';
+import { createServer, request as proxyRequest, type Server } from 'node:http';
 import { once } from 'node:events';
 import { createRequire } from 'node:module';
 import type { AddressInfo } from 'node:net';
@@ -66,6 +66,60 @@ function testCard(url: string, grpcUrl?: string) {
   });
 }
 function message(id = 'm', extra: Record<string, unknown> = {}) { return { messageId: id, role: 'ROLE_USER', parts: [{ text: 'hello' }], ...extra }; }
+
+it('serves A2A discovery, RPC, REST and AG-UI behind a PREFIX_MATCH gateway', async () => {
+  const { app, url } = await aguiServer(() => {});
+  const origin = new URL(url).origin;
+  const prefix = '/runtimes/demo/invocations';
+  const gateway = createServer((req, res) => {
+    if (!req.url?.startsWith(prefix + '/')) {
+      res.writeHead(404).end();
+      return;
+    }
+    // Model PREFIX_MATCH by forwarding only the portion after the configured prefix.
+    const upstream = proxyRequest(
+      origin + req.url.slice(prefix.length),
+      { method: req.method, headers: req.headers },
+      response => {
+        res.writeHead(response.statusCode!, response.headers);
+        response.pipe(res);
+      },
+    );
+    upstream.on('error', () => res.destroy());
+    req.pipe(upstream);
+  });
+  gateway.listen(0, '127.0.0.1');
+  await once(gateway, 'listening');
+  cleanup.push(() => new Promise<void>(resolve => {
+    gateway.closeAllConnections();
+    gateway.close(() => resolve());
+  }));
+  const publicBase = `http://127.0.0.1:${(gateway.address() as AddressInfo).port}${prefix}`;
+  const rpcPath = '/agent/rpc';
+  const restPath = '/agent/rest';
+  const agentCard = testCard(publicBase);
+  agentCard.supportedInterfaces[0]!.url = publicBase + rpcPath;
+  agentCard.supportedInterfaces[1]!.url = publicBase + restPath;
+  mountA2aHttp(app, {
+    authenticate, execute: () => 'done', agentCard, rpcPath, restPath, publicPathPrefix: prefix,
+  });
+
+  const headers = { authorization: 'Bearer alice', 'a2a-version': '1.0' };
+  const discovery = await fetch(publicBase + '/.well-known/agent-card.json', { headers });
+  expect(discovery.status).toBe(200);
+  const card = await json(discovery);
+  const [rpcUrl, restUrl] = card.supportedInterfaces.map((item: { url: string }) => item.url);
+  expect([rpcUrl, restUrl]).toEqual([publicBase + rpcPath, publicBase + restPath]);
+  const sent = await json(await post(rpcUrl, rpc('SendMessage', { message: message() })));
+  const taskId = sent.result.task.id;
+  const task = await fetch(restUrl + '/tasks/' + taskId, { headers });
+  expect(task.status).toBe(200);
+  expect((await json(task)).id).toBe(taskId);
+  const events = await frames(await post(publicBase + '/ag-ui', input('proxy-run')));
+  expect(events[0]).toMatchObject({ type: 'RUN_STARTED', runId: 'proxy-run' });
+  expect(events.at(-1)).toMatchObject({ type: 'RUN_FINISHED', runId: 'proxy-run' });
+  expect((await fetch(origin + prefix + rpcPath)).status).toBe(404);
+});
 
 it('local encrypted storage persists across instances and serializes atomic updates', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'agentarts-full-store-')); cleanup.push(() => rm(directory, { recursive: true, force: true }));

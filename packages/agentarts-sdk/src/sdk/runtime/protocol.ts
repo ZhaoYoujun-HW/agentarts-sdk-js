@@ -51,6 +51,8 @@ export interface RuntimeHttpProtocol {
   readonly authentication?: ProtocolAuthentication;
   readonly routes: ReadonlyArray<ProtocolRoute & { readonly prefix?: boolean }>;
   readonly maxRequests: number;
+  /** Optional wire envelope for route, method and capacity rejections issued by the host. */
+  rejectionBody?(status: number, code: string): Record<string, unknown>;
   handleHttp(request: IncomingMessage, response: ServerResponse): void | Promise<void>;
   shutdown?(): Promise<void>;
 }

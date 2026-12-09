@@ -81,6 +81,9 @@ export type { UploadRuntimeFilesOptions } from './upload-files.js';
 
 export {
   createAgent,
+  invokeChat,
+  invokeChatInterrupt,
+  showChatHistory,
   updateAgent,
   createOrUpdateAgent,
   getAgents,
