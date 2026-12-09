@@ -237,6 +237,9 @@ importers:
       '@grpc/grpc-js':
         specifier: ^1.14.7
         version: 1.14.7
+      '@types/express':
+        specifier: ^5.0.6
+        version: 5.0.6
       express:
         specifier: 5.3.0
         version: 5.3.0
@@ -244,9 +247,6 @@ importers:
       '@huaweicloud/agentarts-sdk':
         specifier: workspace:*
         version: link:../agentarts-sdk
-      '@types/express':
-        specifier: ^5.0.6
-        version: 5.0.6
 
   packages/agentarts-protocol-agui:
     dependencies:
@@ -265,6 +265,16 @@ importers:
       rxjs:
         specifier: 7.8.1
         version: 7.8.1
+      zod:
+        specifier: 4.6.7
+        version: 4.6.7
+    devDependencies:
+      '@huaweicloud/agentarts-sdk':
+        specifier: workspace:*
+        version: link:../agentarts-sdk
+
+  packages/agentarts-protocol-managed-chat:
+    dependencies:
       zod:
         specifier: 4.6.7
         version: 4.6.7
@@ -293,6 +303,9 @@ importers:
       '@langchain/langgraph':
         specifier: '>=1.0.0'
         version: 1.7.5(@langchain/core@1.4.2(openai@7.60.0(undici@7.30.2)(ws@8.23.0)(zod@4.6.7))(ws@8.23.0))(zod@4.6.7)
+      '@types/ws':
+        specifier: ^8.18.1
+        version: 8.18.2
       commander:
         specifier: ^15.1.0
         version: 15.1.0

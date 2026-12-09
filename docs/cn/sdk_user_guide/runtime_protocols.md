@@ -49,6 +49,10 @@ runtime.run('127.0.0.1', 8000);
 
 `createA2aService({ runtime, authenticate, agentCard, storage, execute })` 返回 `http`（可传给 Node createServer 或挂载于 Express）、`grpcDefinition`、`grpcService`、`handler` 和 `close()`。HTTP 默认路径是 `/a2a`、`/a2a/rest`、`/.well-known/agent-card.json`。Card 必须显式声明真实 URL、绑定、版本及认证方式；HTTPS 为默认要求，仅回环开发允许 HTTP。A2A 请求使用 `A2A-Version: 1.0`。
 
+在使用 `PREFIX_MATCH` 并剥离路径前缀的网关后部署时，`createA2aService()` 和 `mountA2aHttp()` 接受 `publicPathPrefix`。例如，网关剥离 `/runtimes/demo/invocations`，容器配置 `rpcPath: '/a2a'` 和 `restPath: '/a2a/rest'`，则 Card 的 JSON-RPC、HTTP+JSON 地址分别以 `/runtimes/demo/invocations/a2a` 和 `/runtimes/demo/invocations/a2a/rest` 结尾。容器继续在 `cardPath` 提供发现文档，AG-UI 也在容器配置的 `path`（默认 `/ag-ui`）接收请求。省略 `publicPathPrefix` 时，Card 使用原有路径。仅注册协议的 Runtime 仍可通过内部 `GET /ping` 检查健康状态，调用 `app.entrypoint(...)` 后才启用 `POST /invocations`。
+
+文本模式的 `createA2aAdapter()` 也接受 `publicPathPrefix`。该接口用 `path` 设置容器内的 JSON-RPC 路径，Card 对外公布 `publicPathPrefix + path`。
+
 ```ts
 import * as grpc from '@grpc/grpc-js';
 // service 是 createA2aService() 的返回值；Card 同时声明实际 GRPC 地址。

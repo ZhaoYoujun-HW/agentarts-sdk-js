@@ -1570,17 +1570,27 @@ export class AgentArtsRuntimeApp {
       if (mounted && !mounted.registration.disposal) {
         const registration = mounted.registration;
         const isolated = registration.maxRequests !== undefined;
+        const rejectionBody = (status: number, code: string) => {
+          if ('handleHttp' in registration.protocol && registration.protocol.rejectionBody) {
+            try {
+              return registration.protocol.rejectionBody(status, code);
+            } catch {
+              // Rejections still use the host's safe default if a custom encoder fails.
+            }
+          }
+          return { error: code };
+        };
         // Aborted request bodies may emit a later ECONNRESET after a parser has
         // removed its listeners. Keep an observer until IncomingMessage closes.
         const observeRequestError = () => {};
         req.on('error', observeRequestError);
         req.once('close', () => req.off('error', observeRequestError));
         if (!mounted.methods.includes(req.method ?? 'GET')) {
-          await this._writeResponse(res, new JsonResponse({ statusCode: 405, content: { error: 'METHOD_NOT_ALLOWED' }, headers: { allow: mounted.methods.join(', ') } }));
+          await this._writeResponse(res, new JsonResponse({ statusCode: 405, content: rejectionBody(405, 'METHOD_NOT_ALLOWED'), headers: { allow: mounted.methods.join(', ') } }));
           return;
         }
         if (isolated ? registration.requests.size >= registration.maxRequests! : this._protocolRequests >= this._maxProtocolRequests) {
-          await this._writeResponse(res, new JsonResponse({ statusCode: 503, content: { error: 'PROTOCOL_CAPACITY' }, headers: { connection: 'close' } }));
+          await this._writeResponse(res, new JsonResponse({ statusCode: 503, content: rejectionBody(503, 'PROTOCOL_CAPACITY'), headers: { connection: 'close' } }));
           return;
         }
         if (!isolated) this._protocolRequests++;
@@ -1592,7 +1602,7 @@ export class AgentArtsRuntimeApp {
           if ('handleHttp' in protocol) {
             const rawPath = req.url?.split('?', 1)[0];
             if (rawPath !== pathname) {
-              await this._writeResponse(res, new JsonResponse({ statusCode: 400, content: { error: 'INVALID_PATH' } }));
+              await this._writeResponse(res, new JsonResponse({ statusCode: 400, content: rejectionBody(400, 'INVALID_PATH') }));
               return;
             }
             await this._dispatchProtocolHttp(protocol, req, res);
@@ -1621,7 +1631,7 @@ export class AgentArtsRuntimeApp {
         }
         return;
       }
-      if (pathname === '/invocations') {
+      if (pathname === '/invocations' && this.handlers['main']) {
         if (req.method !== 'POST') {
           await this._writeResponse(
             res,

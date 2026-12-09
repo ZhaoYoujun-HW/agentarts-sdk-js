@@ -1,8 +1,55 @@
 /** runtime SDK business operations, returning structured results. */
 import { RuntimeClient, LocalRuntimeClient } from '../../../sdk/service/runtime-client.js';
+import { SignMode } from '../../../sdk/service/http-client.js';
 import { getRegion, getControlPlaneEndpoint } from '../../../sdk/utils/constant.js';
 import { executeOperation } from '../common.js';
 import type { OperationOptions } from '../common.js';
+
+function chatClient(options: OperationOptions, bearerToken?: string | null): RuntimeClient {
+  return new RuntimeClient({
+    dataEndpoint: options.dataEndpoint,
+    regionId: options.region ?? getRegion(),
+    verifySsl: !options.skipSslVerification,
+    signMode: bearerToken ? SignMode.SDK_HMAC_SHA256 : SignMode.V11_HMAC_SHA256,
+  });
+}
+
+/** The command's JSON result contains the complete sequence, in arrival order. */
+async function collectEvents<T>(stream: Promise<AsyncIterable<T>>): Promise<T[]> {
+  const events: T[] = [];
+  for await (const event of await stream) events.push(event);
+  return events;
+}
+
+export function invokeChat(
+  args: Parameters<RuntimeClient['invokeChat']>,
+  options: OperationOptions = {},
+) {
+  return executeOperation(
+    () => chatClient(options, args[3]?.bearerToken),
+    (client) => collectEvents(client.invokeChat(...args)),
+  );
+}
+
+export function invokeChatInterrupt(
+  args: Parameters<RuntimeClient['invokeChatInterrupt']>,
+  options: OperationOptions = {},
+) {
+  return executeOperation(
+    () => chatClient(options, args[3]?.bearerToken),
+    (client) => client.invokeChatInterrupt(...args),
+  );
+}
+
+export function showChatHistory(
+  args: Parameters<RuntimeClient['showChatHistory']>,
+  options: OperationOptions = {},
+) {
+  return executeOperation(
+    () => chatClient(options, args[2]?.bearerToken),
+    (client) => collectEvents(client.showChatHistory(...args)),
+  );
+}
 
 /** Local runtime health check; existing invoke command already supports local invocation. */
 export function pingAgent(

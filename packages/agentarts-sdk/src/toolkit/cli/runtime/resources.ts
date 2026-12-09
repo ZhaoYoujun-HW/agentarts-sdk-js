@@ -3,9 +3,61 @@ import { Command } from 'commander';
 import type { RuntimeClient } from '../../../sdk/service/runtime-client.js';
 import * as operations from '../../operations/runtime/index.js';
 import { registerOperationCommands } from '../operation-commands.js';
-import type { OperationCommand } from '../operation-commands.js';
+import type { OperationCommand, OperationField } from '../operation-commands.js';
+
+const chatContext: OperationField[] = [
+  { key: 'runtimeName', flag: 'runtime-name', kind: 'string', required: true },
+  { key: 'sessionId', flag: 'session-id', kind: 'string', required: true },
+];
+const chatOptions: OperationField = {
+  key: 'options',
+  flag: 'options',
+  kind: 'object',
+  required: false,
+};
 
 export const runtimeCommands: OperationCommand[] = [
+  {
+    name: 'invoke-chat',
+    method: 'invokeChat',
+    fields: [
+      ...chatContext,
+      { key: 'body', flag: 'body', kind: 'object', required: true },
+      chatOptions,
+    ],
+    destructive: false,
+    session: false,
+    dataEndpoint: true,
+    run: (args, options) =>
+      operations.invokeChat(args as Parameters<RuntimeClient['invokeChat']>, options),
+  },
+  {
+    name: 'invoke-chat-interrupt',
+    method: 'invokeChatInterrupt',
+    fields: [
+      ...chatContext,
+      { key: 'body', flag: 'body', kind: 'object', required: false },
+      chatOptions,
+    ],
+    destructive: false,
+    session: false,
+    dataEndpoint: true,
+    run: (args, options) =>
+      operations.invokeChatInterrupt(
+        args as Parameters<RuntimeClient['invokeChatInterrupt']>,
+        options,
+      ),
+  },
+  {
+    name: 'show-chat-history',
+    method: 'showChatHistory',
+    fields: [...chatContext, chatOptions],
+    destructive: false,
+    session: false,
+    dataEndpoint: true,
+    run: (args, options) =>
+      operations.showChatHistory(args as Parameters<RuntimeClient['showChatHistory']>, options),
+  },
   {
     name: 'ping',
     method: 'pingAgent',

@@ -28,6 +28,7 @@ import {
 } from '@a2a-js/sdk/errors';
 import { taskListing, validateList } from './list.js';
 import { fields } from './input.js';
+import { advertisedPath } from './public-path.js';
 import {
   authenticateProtocol,
   protocolFailure,
@@ -52,6 +53,8 @@ export interface A2aAdapterOptions {
   authenticate: ProtocolAuthenticator;
   execute: TextExecutor;
   path?: string;
+  /** Gateway path prefix for advertised JSON-RPC URLs. The local mount remains at path. */
+  publicPathPrefix?: string;
   cardPath?: string;
   publicAgentCard?: boolean;
   maxBodyBytes?: number;
@@ -87,7 +90,7 @@ export function createA2aAdapter(options: A2aAdapterOptions): RuntimeProtocol {
       endpoint.protocolBinding !== 'JSONRPC' ||
       endpoint.protocolVersion !== '1.0' ||
       endpoint.tenant !== routingTenant ||
-      url.pathname !== path ||
+      url.pathname !== advertisedPath(path, options.publicPathPrefix) ||
       url.username ||
       url.password ||
       url.search ||

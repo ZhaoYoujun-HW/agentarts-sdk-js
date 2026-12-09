@@ -33,6 +33,7 @@ async function setup(
   execute: TextExecutor = () => 'hello',
   routingTenant?: string,
   options: ConstructorParameters<typeof AgentArtsRuntimeApp>[0] = {},
+  routing = { path: '/a2a', publicPathPrefix: '' },
 ) {
   const app = new AgentArtsRuntimeApp(options);
   const server = app.run('127.0.0.1', 0);
@@ -49,6 +50,7 @@ async function setup(
           : null;
   app.use(
     createA2aAdapter({
+      ...routing,
       authenticate,
       execute,
       agentCard: AgentCard.fromJSON({
@@ -56,7 +58,7 @@ async function setup(
         version: '1.0.0',
         supportedInterfaces: [
           {
-            url: url + '/a2a',
+            url: url + routing.publicPathPrefix + routing.path,
             protocolBinding: 'JSONRPC',
             protocolVersion: '1.0',
             ...(routingTenant ? { tenant: routingTenant } : {}),
@@ -109,6 +111,19 @@ async function events(response: globalThis.Response): Promise<any[]> {
 async function json(response: globalThis.Response): Promise<any> {
   return response.json();
 }
+
+it('advertises the gateway URL and accepts forwarded JSON-RPC at the text adapter mount', async () => {
+  const path = '/text/rpc';
+  const publicPathPrefix = '/runtimes/demo/invocations';
+  const { url, post } = await setup(undefined, undefined, {}, { path, publicPathPrefix });
+  const discovery = await fetch(url + '/.well-known/agent-card.json', {
+    headers: { authorization: 'Bearer local-test' },
+  });
+  expect((await json(discovery)).supportedInterfaces[0].url).toBe(url + publicPathPrefix + path);
+  const response = await json(await post(path, rpc('SendMessage', { message: message() })));
+  expect(response.result.task.status.state).toBe('TASK_STATE_COMPLETED');
+  expect((await post(publicPathPrefix + path, {})).status).toBe(404);
+});
 
 it('AGUI accepts minimal input with omitted optional tools, context and state', async () => {
   const { post } = await setup();

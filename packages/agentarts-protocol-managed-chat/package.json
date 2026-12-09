@@ -1,0 +1,24 @@
+{
+  "name": "@huaweicloud/agentarts-protocol-managed-chat",
+  "version": "0.0.9",
+  "type": "module",
+  "description": "Managed Chat HTTP and SSE server for AgentArts runtimes",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": ["dist", "examples/approval.ts", "README.md", "LICENSE"],
+  "license": "Apache-2.0",
+  "engines": { "node": ">=20" },
+  "dependencies": { "zod": "4.6.7" },
+  "peerDependencies": { "@huaweicloud/agentarts-sdk": "workspace:^" },
+  "devDependencies": { "@huaweicloud/agentarts-sdk": "workspace:*" },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "clean": "node ../../scripts/clean.mjs"
+  }
+}

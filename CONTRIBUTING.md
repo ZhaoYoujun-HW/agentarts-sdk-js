@@ -10,12 +10,13 @@
 
 ## 发布（npm）
 
-维护者通过推送 tag 触发 [`.github/workflows/publish-npm.yml`](.github/workflows/publish-npm.yml)，自动发布四个包（各自独立发布，不判断包之间的先后依赖）：
+维护者通过推送 tag 触发 [`.github/workflows/publish-npm.yml`](.github/workflows/publish-npm.yml)，自动发布五个包（各自独立发布，不判断包之间的先后依赖）：
 
 1. `@huaweicloud/huaweicloud-sdk-agentidentity`
 2. `@huaweicloud/agentarts-sdk`
 3. `@huaweicloud/agentarts-protocol-a2a`
 4. `@huaweicloud/agentarts-protocol-agui`
+5. `@huaweicloud/agentarts-protocol-managed-chat`
 
 仓库设置：
 
@@ -34,12 +35,12 @@ git tag v0.0.2            # 必须与 @huaweicloud/agentarts-sdk 的 version 一
 git push origin main --tags
 ```
 
-工作流会先执行构建、类型检查、单元测试与四个包的打包校验（tarball 必须包含
+工作流会先执行构建、类型检查、单元测试与五个包的打包校验（tarball 必须包含
 `dist/index.js`、`README.md`、`LICENSE`，且不含未改写的 `workspace:` 依赖），
-然后依次发布四个包，互不等待；目标版本已存在时自动跳过，便于重复打 tag 或只升其中一个包。
+然后依次发布五个包，互不等待；目标版本已存在时自动跳过，便于重复打 tag 或只升其中一个包。
 也可以在 **Actions → Publish to npm → Run workflow** 中以 `dry_run=true` 手动验证（只构建/测试/打包，不发布）。
 
-> tag 版本以 `@huaweicloud/agentarts-sdk` 为准；其余三个包按其自身 `version` 发布，
+> tag 版本以 `@huaweicloud/agentarts-sdk` 为准；其余四个包按其自身 `version` 发布，
 > 与 tag 不一致时工作流会给出告警。
 > 版本解析与 tag 校验集中在 [`scripts/publish-meta.mjs`](scripts/publish-meta.mjs)，
 > 可本地运行 `node scripts/publish-meta.mjs` 预检。

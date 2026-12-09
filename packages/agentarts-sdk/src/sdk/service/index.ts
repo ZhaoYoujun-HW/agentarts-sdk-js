@@ -32,6 +32,8 @@ export type {
   ExecCommandOptions,
   GetAgentsOptions,
   InvokeAgentOptions,
+  ManagedAgentChatOptions,
+  ManagedAgentHistoryOptions,
   RuntimeClientOptions,
   RuntimeResponse,
   StartSessionOptions,
@@ -41,6 +43,7 @@ export type {
   UploadFileSpec,
   UploadFilesOptions,
 } from './runtime-client.js';
+export type * from './managed-agent-chat-types.js';
 
 export { MemoryHttpService } from './memory-service.js';
 export type { MemoryHttpServiceOptions } from './memory-service.js';

@@ -2,7 +2,7 @@
 // Resolves and validates the release metadata consumed by
 // `.github/workflows/publish-npm.yml`.
 //
-// The workflow publishes four packages, always in dependency order, so the
+// The workflow publishes five packages, always in dependency order, so the
 // version of every package is resolved in one place instead of being repeated
 // in shell snippets. Run locally to preview:
 //
@@ -39,6 +39,11 @@ export const PACKAGES = Object.freeze([
     directory: 'agentarts-protocol-agui',
     name: '@huaweicloud/agentarts-protocol-agui',
   },
+  {
+    key: 'managed_chat_version',
+    directory: 'agentarts-protocol-managed-chat',
+    name: '@huaweicloud/agentarts-protocol-managed-chat',
+  },
 ]);
 
 const TAG_PATTERN =
@@ -48,7 +53,7 @@ function message(error) {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** Read the four publishable manifests, verifying each name and version. */
+/** Read the five publishable manifests, verifying each name and version. */
 export function readVersions(root = process.cwd()) {
   return PACKAGES.map(({ key, directory, name }) => {
     const file = `packages/${directory}/package.json`;

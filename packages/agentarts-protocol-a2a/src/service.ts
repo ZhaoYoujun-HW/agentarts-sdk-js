@@ -9,11 +9,14 @@ import { authenticateProtocol, registerProtocolAuthentication, makeProtocolReque
 import { A2aAgentEngine, type A2aEngineOptions } from './engine.js';
 import { A2aPushDispatcher, type A2aPushOptions } from './push.js';
 import { normalizeRpc, normalizeSend, normalizePush } from './wire.js';
+import { advertisedPath } from './public-path.js';
 
 export interface A2aServiceOptions extends Omit<A2aEngineOptions, 'authenticateScope' | 'push'> {
   authenticate: ProtocolAuthenticator;
   rpcPath?: string;
   restPath?: string;
+  /** Path prefix advertised by the Agent Card and stripped by the HTTP gateway before forwarding. */
+  publicPathPrefix?: string;
   cardPath?: string;
   publicAgentCard?: boolean;
   allowedOrigins?: readonly string[];
@@ -85,6 +88,8 @@ export function mountA2aHttp(
 function createService(options: A2aServiceOptions, mountedHttp: boolean): A2aService {
   const rpcPath = options.rpcPath ?? '/a2a';
   const restPath = options.restPath ?? '/a2a/rest';
+  const publicRpcPath = advertisedPath(rpcPath, options.publicPathPrefix);
+  const publicRestPath = advertisedPath(restPath, options.publicPathPrefix);
   const cardPath = options.cardPath ?? '/.well-known/agent-card.json';
   if (typeof options.authenticate !== 'function' || typeof options.execute !== 'function') throw new TypeError('authenticate and execute are required');
   boundedInteger(options.maxRequests ?? 64, 'maxRequests');
@@ -102,7 +107,7 @@ function createService(options: A2aServiceOptions, mountedHttp: boolean): A2aSer
     for (const endpoint of card.supportedInterfaces) {
       const url = new URL(endpoint.url);
       if (endpoint.protocolVersion !== '1.0' || endpoint.tenant !== routing || !['JSONRPC', 'HTTP+JSON', 'GRPC'].includes(endpoint.protocolBinding) || url.username || url.password || url.search || url.hash || (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname))) ||
-          (endpoint.protocolBinding === 'JSONRPC' && url.pathname !== rpcPath) || (endpoint.protocolBinding === 'HTTP+JSON' && url.pathname !== restPath)) throw new TypeError('Invalid advertised interface');
+          (endpoint.protocolBinding === 'JSONRPC' && url.pathname !== publicRpcPath) || (endpoint.protocolBinding === 'HTTP+JSON' && url.pathname !== publicRestPath)) throw new TypeError('Invalid advertised interface');
     }
   };
   validateCard(card);
