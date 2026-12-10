@@ -12,7 +12,11 @@ import {
   type ProtocolRegistration,
   type SlotLease,
 } from '@huaweicloud/agentarts-sdk/sdk/runtime';
-import type { ManagedAgentChatEvent } from '@huaweicloud/agentarts-sdk/sdk/service';
+import {
+  createPlaygroundDiagnosticRedactor,
+  redactPlaygroundDiagnostic,
+  type ManagedAgentChatEvent,
+} from '@huaweicloud/agentarts-sdk/sdk/service';
 import type {
   ManagedChatCallbackEvent,
   ManagedChatCallbacks,
@@ -24,6 +28,7 @@ import {
   parseChatRequest,
   parseInterruptRequest,
   parsePageIndex,
+  parsePlaygroundRequest,
   validateChatEvent,
   validateHistoryPage,
   validateInterruptResponse,
@@ -54,7 +59,7 @@ export interface ManagedChatHttpOptions extends ManagedChatCallbacks {
   trustedGateway?: boolean;
 }
 
-type Route = 'completions' | 'interrupt' | 'history';
+type Route = 'completions' | 'interrupt' | 'history' | 'playground';
 type Frame = { id?: string; event: string; data: unknown };
 
 function sendJson(res: ServerResponse, status: number, value: unknown): void {
@@ -63,10 +68,14 @@ function sendJson(res: ServerResponse, status: number, value: unknown): void {
   res.end(body);
 }
 
-function writeFrame(res: ServerResponse, frame: Frame): boolean {
+function writeFrame(res: ServerResponse, frame: Frame, redact?: (text: string) => string): boolean {
+  const data =
+    frame.event === 'chat.error' && redact
+      ? redactPlaygroundDiagnostic(frame.data, redact)
+      : frame.data;
   const text =
     (frame.id === undefined ? '' : `id: ${frame.id}\n`) +
-    `event: ${frame.event}\ndata: ${JSON.stringify(frame.data)}\n\n`;
+    `event: ${frame.event}\ndata: ${JSON.stringify(data)}\n\n`;
   if (!res.headersSent) {
     res.writeHead(200, {
       'content-type': 'text/event-stream; charset=utf-8',
@@ -76,9 +85,14 @@ function writeFrame(res: ServerResponse, frame: Frame): boolean {
   return res.write(text);
 }
 
-async function sendFrame(res: ServerResponse, frame: Frame, signal: AbortSignal): Promise<void> {
+async function sendFrame(
+  res: ServerResponse,
+  frame: Frame,
+  signal: AbortSignal,
+  redact?: (text: string) => string,
+): Promise<void> {
   signal.throwIfAborted();
-  if (!writeFrame(res, frame)) await once(res, 'drain', { signal });
+  if (!writeFrame(res, frame, redact)) await once(res, 'drain', { signal });
 }
 
 /** Stop waiting for a callback on disconnect even if its data source ignores cancellation. */
@@ -120,6 +134,7 @@ async function serveChat(
   lease: SlotLease | undefined,
   heartbeatMs: number,
   lifecycle: ChatLifecycle,
+  redact?: (text: string) => string,
 ): Promise<void> {
   const { transportSignal } = lifecycle;
   let outputContext = ctx;
@@ -173,7 +188,7 @@ async function serveChat(
       const item = await whileConnected(pendingNext, transportSignal);
       if (item.done) throw new Error('Managed Chat stream ended before a terminal event');
       const frame = validateChatEvent(item.value, outputContext);
-      await sendFrame(res, frame, transportSignal);
+      await sendFrame(res, frame, transportSignal, redact);
       if (endsChat(frame)) break;
       heartbeat.refresh();
     }
@@ -242,8 +257,18 @@ function checkCredentials(req: IncomingMessage, route: Route): void {
   header(req, 'x-sdk-date', /^\d{8}T\d{6}Z$/, iam && route === 'completions');
 }
 
-function errorBody(code: number): Record<string, unknown> {
-  return { code, message: STATUS_CODES[code] ?? 'Request failed' };
+const playgroundErrorCodes: Readonly<Partial<Record<number, string>>> = {
+  401: 'AgentArts.03005001',
+  404: 'AgentArts.03005002',
+  500: 'AgentArts.03005003',
+};
+
+function errorBody(route: Route, code: number): Record<string, unknown> {
+  const message = STATUS_CODES[code] ?? 'Request failed';
+  const errorCode = route === 'playground' && playgroundErrorCodes[code];
+  return errorCode
+    ? { error_code: errorCode, error_msg: message, code, message }
+    : { code, message };
 }
 
 /** Mount the container-side routes behind a runtime gateway's PREFIX_MATCH mapping. */
@@ -259,11 +284,17 @@ export function mountManagedChatHttp(
   if (options.trustedGateway !== undefined && typeof options.trustedGateway !== 'boolean')
     throw new TypeError('Managed Chat trustedGateway must be a boolean');
   const managedGateway = options.trustedGateway === true;
+  const routes: Route[] = ['completions', 'interrupt', 'history'];
+  if (options.startPlayground !== undefined) {
+    if (typeof options.startPlayground !== 'function')
+      throw new TypeError('Managed Chat startPlayground must be a function');
+    routes.push('playground');
+  }
   const maxRequests = boundedInteger(options.maxRequests ?? 64, 'maxRequests');
   const heartbeatMs = boundedInteger(options.heartbeatMs ?? 10000, 'heartbeatMs', 2147483647);
   const registrations: ProtocolRegistration[] = [];
   try {
-    for (const route of ['completions', 'interrupt', 'history'] as const) {
+    for (const route of routes) {
       const path = `/v1/chat/${route}`;
       const active = new Map<ServerResponse, () => void>();
       const work = new Map<Promise<void>, () => void>();
@@ -271,7 +302,7 @@ export function mountManagedChatHttp(
       registrations.push(
         app.registerHttpProtocol({
           routes: [{ path, methods: [route === 'history' ? 'GET' : 'POST'] }],
-          rejectionBody: errorBody,
+          rejectionBody: (code) => errorBody(route, code),
           // Reserve room for answers when all starting turns hold execution permits.
           // History and interrupts have distinct pools so an open SSE cannot exclude them.
           maxRequests: route === 'completions' ? app.maxConcurrency + maxRequests : maxRequests,
@@ -372,7 +403,7 @@ export function mountManagedChatHttp(
               const code =
                 Number.isInteger(status) && status >= 400 && status <= 599 ? status : 500;
               if (!req.complete) res.setHeader('connection', 'close');
-              sendJson(res, code, errorBody(code));
+              sendJson(res, code, errorBody(route, code));
             } finally {
               handled();
             }
@@ -451,6 +482,22 @@ async function handle(
       ctx.signal,
     );
     sendJson(res, 200, validateInterruptResponse(result, intent));
+    return;
+  }
+  if (route === 'playground') {
+    const body = parsePlaygroundRequest(json);
+    const redact = createPlaygroundDiagnosticRedactor(body);
+    const lease = app.acquireSlot();
+    // The route is registered only when the adapter supplies this callback.
+    await serveChat(
+      res,
+      ctx,
+      () => callbacks.startPlayground!(body, ctx),
+      lease,
+      heartbeatMs,
+      lifecycle,
+      redact,
+    );
     return;
   }
   const body = parseChatRequest(json);
