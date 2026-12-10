@@ -1,6 +1,6 @@
 import { createHash, randomUUID, createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
-import { mkdir, readdir, rename, unlink, open, lstat, realpath } from 'node:fs/promises';
+import { mkdir, readdir, opendir, rename, unlink, open, lstat, realpath } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
 import { ExecutionError, boundedInteger } from './execution.js';
 
@@ -12,6 +12,26 @@ export interface ProtocolStorage {
   list<T>(scope: string): Promise<StoredProtocolRecord<T>[]>;
 }
 export interface ProtocolStorageOptions { maxRecords?: number; maxRecordBytes?: number; maxTotalBytes?: number }
+/** Optional local maintenance budgets; independent of normal write limits. */
+export interface ProtocolStorageMaintenanceOptions {
+  /** Maximum decoded record value budget; defaults to 4 MiB. */
+  maxRecordBytes?: number;
+}
+export interface ProtocolStorageScanOptions extends ProtocolStorageMaintenanceOptions {
+  /** Opaque filename cursor returned by the preceding page. */
+  after?: string;
+  /** Maximum candidate records read per page (including other scopes); defaults to 100. */
+  limit?: number;
+  /** Maximum directory entries inspected per call; defaults to 100000. */
+  maxScanEntries?: number;
+  /** Maximum encoded file bytes read per page; defaults to 8 MiB. */
+  maxBytes?: number;
+}
+export interface ProtocolStorageScanPage<T = unknown> {
+  records: StoredProtocolRecord<T>[];
+  /** Continue even when records is empty. Absent only when this pass is complete. */
+  nextCursor?: string;
+}
 export function protocolSnapshot<T>(value: T, maximum = 2 * 1024 * 1024): T {
   const seen = new Set<object>();
   let nodes = 0;
@@ -110,8 +130,8 @@ export class FileProtocolStorage implements ProtocolStorage {
       const queueKey = this.windows ? canonical.toLowerCase() : canonical;
       // Coordinate initialization and updates even when paths alias one directory.
       await serial(queueKey, async () => {
-        for (const file of await readdir(canonical)) {
-          if (/^[a-f0-9-]{36}\.tmp$/.test(file)) await unlink(join(canonical, file));
+        for await (const entry of await opendir(canonical)) {
+          if (/^[a-f0-9-]{36}\.tmp$/.test(entry.name)) await unlink(join(canonical, entry.name));
         }
       });
       return { directory: canonical, queueKey };
@@ -123,7 +143,7 @@ export class FileProtocolStorage implements ProtocolStorage {
     if (files.length > this.maximum) throw new ExecutionError('CAPACITY', 'Protocol storage exceeds record limit');
     return files;
   }
-  private async read(directory: string, file: string): Promise<{ scope: string; key: string; value: unknown } | undefined> {
+  private async read(directory: string, file: string, maximum = this.bytes): Promise<{ scope: string; key: string; value: unknown } | undefined> {
     try {
       const path = join(directory, file);
       // Windows has no POSIX O_NOFOLLOW. The storage directory must be protected by its ACL.
@@ -134,7 +154,7 @@ export class FileProtocolStorage implements ProtocolStorage {
       let encoded: string;
       try {
         const info = await handle.stat();
-        if (!info.isFile() || info.size > this.bytes * 2 + 4096) throw new Error('Invalid protocol storage record');
+        if (!info.isFile() || info.size > maximum * 2 + 4096) throw new Error('Invalid protocol storage record');
         encoded = await handle.readFile('utf8');
       } finally { await handle.close(); }
       const envelope = JSON.parse(encoded);
@@ -145,8 +165,10 @@ export class FileProtocolStorage implements ProtocolStorage {
         decipher.setAuthTag(Buffer.from(envelope.tag, 'base64'));
         encoded = Buffer.concat([decipher.update(Buffer.from(envelope.data, 'base64')), decipher.final()]).toString('utf8');
       } else if (this.encryptionKey) throw new Error('Expected encrypted protocol storage');
-      const record = protocolSnapshot(JSON.parse(encoded), this.bytes + 4096);
+      const record = protocolSnapshot(JSON.parse(encoded), maximum + 4096);
       if (identity(record.scope, record.key) + '.json' !== file) throw new Error('Protocol record identity mismatch');
+      // Envelope overhead must not enlarge the decoded value budget.
+      protocolSnapshot(record.value, maximum);
       return record;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
@@ -160,10 +182,10 @@ export class FileProtocolStorage implements ProtocolStorage {
   async update<T>(scope: string, key: string, change: (previous: T | undefined) => T | undefined): Promise<T | undefined> {
     const { directory, queueKey } = await this.ready;
     return serial(queueKey, async () => {
-      const files = await this.entries(directory);
       const file = identity(scope, key) + '.json';
       const next = change(await this.get<T>(scope, key));
       if (next === undefined) { await unlink(join(directory, file)).catch(error => { if (error.code !== 'ENOENT') throw error; }); return undefined; }
+      const files = await this.entries(directory);
       const value = protocolSnapshot(next, this.bytes);
       if (!files.includes(file) && files.length >= this.maximum) throw new ExecutionError('CAPACITY', 'Protocol storage full');
       let encoded = JSON.stringify({ scope, key, value });
@@ -193,6 +215,66 @@ export class FileProtocolStorage implements ProtocolStorage {
       return protocolSnapshot(value, this.bytes);
     });
   }
+  /** Delete a validated record even after reducing capacity or record-size limits. */
+  async remove(scope: string, key: string, options: ProtocolStorageMaintenanceOptions = {}): Promise<boolean> {
+    const maximum = boundedInteger(options.maxRecordBytes ?? 4 * 1024 * 1024, 'maxRecordBytes', Math.floor((Number.MAX_SAFE_INTEGER - 4096) / 2));
+    const { directory, queueKey } = await this.ready;
+    return serial(queueKey, async () => {
+      const file = identity(scope, key) + '.json';
+      if (!await this.read(directory, file, maximum)) return false;
+      await unlink(join(directory, file));
+      return true;
+    });
+  }
+
+  /**
+   * Bounded maintenance enumeration, independent of write capacity. Pages are
+   * ordered by filename, so deleting earlier pages cannot shift later records.
+   * Not a snapshot: pause writers for a complete pass, or restart after writes.
+   */
+  async scan<T>(scope: string, options: ProtocolStorageScanOptions = {}): Promise<ProtocolStorageScanPage<T>> {
+    const limit = boundedInteger(options.limit ?? 100, 'limit', 10000);
+    const scanLimit = boundedInteger(options.maxScanEntries ?? 100000, 'maxScanEntries');
+    const byteLimit = boundedInteger(options.maxBytes ?? 8 * 1024 * 1024, 'maxBytes');
+    const maximum = boundedInteger(options.maxRecordBytes ?? 4 * 1024 * 1024, 'maxRecordBytes', Math.floor((Number.MAX_SAFE_INTEGER - 4096) / 2));
+    if (options.after !== undefined && !/^[a-f0-9]{64}\.json$/.test(options.after)) throw new TypeError('Invalid storage scan cursor');
+    const { directory, queueKey } = await this.ready;
+    return serial(queueKey, async () => {
+      // Retain only limit + 1 filenames. Never materialize an unbounded readdir.
+      const files: string[] = [];
+      let scanned = 0;
+      for await (const entry of await opendir(directory)) {
+        if (++scanned > scanLimit) throw new ExecutionError('INPUT_LIMIT', 'Storage scan entry budget exceeded; increase maxScanEntries');
+        const file = entry.name;
+        if (!/^[a-f0-9]{64}\.json$/.test(file) || (options.after !== undefined && file <= options.after)) continue;
+        let low = 0, high = files.length;
+        while (low < high) {
+          const mid = (low + high) >>> 1;
+          if (files[mid]! < file) low = mid + 1; else high = mid;
+        }
+        if (low <= limit) {
+          files.splice(low, 0, file);
+          if (files.length > limit + 1) files.pop();
+        }
+      }
+      const records: StoredProtocolRecord<T>[] = [];
+      let bytes = 0;
+      let previous = options.after;
+      for (const file of files.slice(0, limit)) {
+        const size = (await lstat(join(directory, file))).size;
+        if (size > byteLimit - bytes) {
+          if (previous === options.after) throw new ExecutionError('INPUT_LIMIT', 'Storage scan record exceeds maxBytes');
+          return { records, nextCursor: previous };
+        }
+        const record = await this.read(directory, file, maximum);
+        bytes += size;
+        previous = file;
+        if (record?.scope === scope) records.push({ key: record.key, value: record.value as T });
+      }
+      return { records, ...(files.length > limit ? { nextCursor: previous } : {}) };
+    });
+  }
+
   async list<T>(scope: string): Promise<StoredProtocolRecord<T>[]> {
     const { directory } = await this.ready;
     const result: StoredProtocolRecord<T>[] = [];

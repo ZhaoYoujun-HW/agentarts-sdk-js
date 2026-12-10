@@ -84,6 +84,42 @@ AG-UI 执行器接收未经文本扁平化的完整校验输入，`context.emit(
 
 默认最多 1024 条记录、单条 4 MiB、总量 64 MiB；A2A 幂等索引也计入记录数，每身份默认最多 64 个任务。满容量时拒绝写入，不能无限使用磁盘；应用需制定保留/归档策略。AG-UI 保留最近至多 8 个 run 并按记录大小淘汰旧 run，旧 run 淘汰后不保证永久幂等；A2A 历史也有大小上限。
 
+### 文件存储超限后的维护
+
+条数与总字节限额按整个目录计算，不是每个 scope 独立配额。调低条数限额导致已有记录数超限时，普通 `list(scope)` 仍抛出 `CAPACITY`，不会悄悄返回部分结果；新增/覆盖写入继续执行原有容量检查。`update(scope,key,() => undefined)` 可在条数或总字节超限时删除，但仍受普通读取预算限制。
+
+`FileProtocolStorage` 额外提供 `scan(scope, options)` 与 `remove(scope,key,options)`，不改变自定义 `ProtocolStorage` 的必选接口。维护读取预算独立于写入限制，适合调低单条大小限制后的清理；`remove` 先验证/解密记录，再删除，返回是否存在。错误密钥、损坏记录、身份不匹配和符号链接均不会被当成可安全删除的记录。
+
+```ts
+// 暂停该目录的业务写入，由应用决定哪些记录可回收。
+let after: string | undefined;
+do {
+  const page = await storage.scan<MyRecord>(scope, {
+    after,
+    limit: 100,
+    maxScanEntries: 100_000,
+    maxBytes: 8 * 1024 * 1024,
+    maxRecordBytes: 4 * 1024 * 1024,
+  });
+  for (const { key, value } of page.records) {
+    if (canDiscard(value)) {
+      await storage.remove(scope, key, { maxRecordBytes: 4 * 1024 * 1024 });
+    }
+  }
+  after = page.nextCursor;
+} while (after !== undefined); // 空 records 也可能仍有下一页
+```
+
+- `limit` 默认 100、最多 10000，限制每页候选文件数量，包含其他 scope 的候选；只返回指定 scope 的记录。
+- `maxScanEntries` 默认 100000。每次从目录迭代读取，超过此目录项预算会明确报 `INPUT_LIMIT`，不返回部分成功；大目录可显式增大预算。所有目录项（包括非记录文件）都计入。
+- `maxBytes` 默认 8 MiB，限制每页读取的编码文件字节总量（含其他 scope）。预算用尽时返回继续游标；若下一个文件单独超过预算，则报 `INPUT_LIMIT`，需显式增大预算才能前进。
+- `maxRecordBytes` 默认 4 MiB，复用现有读取校验：编码文件最多 `2 * maxRecordBytes + 4096` 字节，解码后的记录信封最多 `maxRecordBytes + 4096` 字节，记录值 `value` 的 JSON UTF-8 编码必须独立满足 `maxRecordBytes`（包括 JSON 引号、转义等开销），不能占用信封预留空间。普通读取也执行对应的值大小校验。JSON 深度、复杂度、加密及身份校验不放宽。旧记录更大时，为 `scan/remove` 显式指定足够但有限的预算；普通写入限额不变。
+- 游标按文件名排序，不依赖数组下标，删除已扫描页面不会跳过后续已有记录。每页与同目录的写入/删除共享进程内队列；整个分页过程不是快照。并发新写入可能落在游标之前，完整维护时应暂停写入，或在写入结束后从头重扫。
+- 每页最多保留 `limit + 1` 个文件名；每页会重新扫描目录，所以完整维护耗时随页数和目录大小增长。此接口面向受控维护，不应替代业务查询。
+
+SDK 不自动决定保留策略，也不跨 scope 回收。若本 scope 清理后仍满额，应由有权限的应用维护其他 scope；不能以此接口绕过正常写入额度。A2A 任务与幂等记录、AG-UI checkpoint 和运行状态的关联保留规则由应用负责。
+
+
 已结束/等待的任务与线程可在重启后查询和续接；进程在执行中崩溃后，A2A 将遗留 owner 的任务转为 INPUT_REQUIRED，等待显式后续消息从 checkpoint 继续；AG-UI 使用新 runId 恢复业务 checkpoint。同一个旧 running runId 返回冲突。不会自动重放未知副作用；业务必须设计幂等键与恢复点，不能承诺外部副作用 exactly-once。
 
 FileProtocolStorage 的协调范围是**一个 OS 进程、一个目录**，可在该进程中创建多个 storage 实例。它不支持多个进程同时写同一目录。多副本仍需另行实现数据库原子性、分布式所有权/租约、事件通道与集群容量控制，不能只换存储就宣称多实例可用。
