@@ -121,6 +121,39 @@ function endsChat(frame: ManagedAgentChatEvent): boolean {
 type ChatSource =
   AsyncIterable<ManagedChatCallbackEvent> | ManagedChatExecution | ManagedChatResumedStream;
 
+interface TurnRedaction {
+  scope: string;
+  turnId: string;
+  redact: (text: string) => string;
+  pendingKey?: string;
+  finished?: boolean;
+}
+
+interface PendingRedactions {
+  questions: Map<string, TurnRedaction>;
+  limit: number;
+}
+
+function redactionScope({ principal, sessionId }: ManagedChatContext): string {
+  return JSON.stringify([principal.tenantId, principal.subject, sessionId]);
+}
+
+function redactionKey(scope: string, questionId: string): string {
+  return JSON.stringify([scope, questionId]);
+}
+
+function forgetPendingRedaction(store: PendingRedactions, turn: TurnRedaction) {
+  if (turn.pendingKey !== undefined && store.questions.get(turn.pendingKey) === turn) {
+    store.questions.delete(turn.pendingKey);
+  }
+  turn.pendingKey = undefined;
+}
+
+function finishRedaction(store: PendingRedactions, turn: TurnRedaction) {
+  turn.finished = true;
+  forgetPendingRedaction(store, turn);
+}
+
 interface ChatLifecycle {
   transportSignal: AbortSignal;
   cancelExecution(): void;
@@ -134,17 +167,20 @@ async function serveChat(
   lease: SlotLease | undefined,
   heartbeatMs: number,
   lifecycle: ChatLifecycle,
-  redact?: (text: string) => string,
+  redaction?: { store: PendingRedactions; turn: TurnRedaction },
 ): Promise<void> {
   const { transportSignal } = lifecycle;
   let outputContext = ctx;
   let accepted = false;
+  let awaitingAnswer = false;
   // A detached execution can outlive the HTTP response, e.g. while waiting for an answer.
   let streamLease = lease;
   const opened = Promise.resolve()
     .then(begin)
     .then((source) => {
       accepted = true;
+      // A rejected answer leaves the original question available for retry.
+      if (redaction) forgetPendingRedaction(redaction.store, redaction.turn);
       if (!('events' in source)) {
         return source[Symbol.asyncIterator]();
       }
@@ -157,10 +193,18 @@ async function serveChat(
         const done = source.executionDone;
         lifecycle.keepExecution(lease ? done.then(lease.release, lease.release) : done);
         streamLease = undefined;
+        if (redaction && lease) {
+          const finish = () => finishRedaction(redaction.store, redaction.turn);
+          void done.then(finish, finish);
+        }
       }
       if (!lease && 'turnId' in source) {
         // The Adapter resolved the question ID to its owning turn.
-        outputContext = { ...ctx, requestId: validateResumedTurnId(source.turnId) };
+        const requestId = validateResumedTurnId(source.turnId);
+        if (redaction && requestId !== redaction.turn.turnId) {
+          throw new Error('Playground answer returned a different turn');
+        }
+        outputContext = { ...ctx, requestId };
       }
       return source.events[Symbol.asyncIterator]();
     });
@@ -188,7 +232,18 @@ async function serveChat(
       const item = await whileConnected(pendingNext, transportSignal);
       if (item.done) throw new Error('Managed Chat stream ended before a terminal event');
       const frame = validateChatEvent(item.value, outputContext);
-      await sendFrame(res, frame, transportSignal, redact);
+      if (redaction && frame.event === 'chat.ask_user_question') {
+        const { store, turn } = redaction;
+        const key = redactionKey(turn.scope, frame.data.request_id);
+        if (turn.finished || store.questions.has(key) || store.questions.size >= store.limit) {
+          throw new Error('Cannot retain the Playground question redactor');
+        }
+        // Publish the redactor before the client can submit the answer.
+        store.questions.set(key, turn);
+        turn.pendingKey = key;
+      }
+      await sendFrame(res, frame, transportSignal, redaction?.turn.redact);
+      awaitingAnswer = frame.event === 'chat.ask_user_question';
       if (endsChat(frame)) break;
       heartbeat.refresh();
     }
@@ -217,6 +272,9 @@ async function serveChat(
     res.end();
   } finally {
     clearInterval(heartbeat);
+    if (redaction && accepted && (!awaitingAnswer || transportSignal.aborted)) {
+      finishRedaction(redaction.store, redaction.turn);
+    }
     // On ask/final the transport detaches without aborting ctx.signal. The adapter
     // owns the durable execution and distinguishes this case from a disconnected client.
     // A source may be delivered after disconnect; detach that iterator too. The
@@ -292,6 +350,10 @@ export function mountManagedChatHttp(
   }
   const maxRequests = boundedInteger(options.maxRequests ?? 64, 'maxRequests');
   const heartbeatMs = boundedInteger(options.heartbeatMs ?? 10000, 'heartbeatMs', 2147483647);
+  const redactions: PendingRedactions = {
+    questions: new Map(),
+    limit: app.maxConcurrency + maxRequests,
+  };
   const registrations: ProtocolRegistration[] = [];
   try {
     for (const route of routes) {
@@ -383,11 +445,18 @@ export function mountManagedChatHttp(
                 signal: execution.signal,
                 requestId: randomUUID(),
               };
-              await handle(route, app, options, req, res, request, ctx, heartbeatMs, {
-                transportSignal: transport.signal,
-                cancelExecution,
-                keepExecution,
-              });
+              await handle(
+                route,
+                app,
+                options,
+                req,
+                res,
+                request,
+                ctx,
+                heartbeatMs,
+                { transportSignal: transport.signal, cancelExecution, keepExecution },
+                redactions,
+              );
             } catch (error) {
               if (res.destroyed || res.writableEnded || transport.signal.aborted) return;
               if (res.headersSent) {
@@ -410,6 +479,7 @@ export function mountManagedChatHttp(
           },
           async shutdown() {
             closing = true;
+            if (route === 'playground') redactions.questions.clear();
             for (const stop of active.values()) stop();
             for (const cancel of work.values()) cancel();
             // Settling an opener can register its detached execution and iterator cleanup.
@@ -439,6 +509,7 @@ async function handle(
   ctx: ManagedChatContext,
   heartbeatMs: number,
   lifecycle: ChatLifecycle,
+  redactions: PendingRedactions,
 ): Promise<void> {
   if (route === 'history') {
     const values = new URL(req.url!, 'http://localhost').searchParams.getAll('page_idx');
@@ -481,7 +552,21 @@ async function handle(
       Promise.resolve(callbacks.interrupt(body, ctx)),
       ctx.signal,
     );
-    sendJson(res, 200, validateInterruptResponse(result, intent));
+    const response = validateInterruptResponse(result, intent);
+    if (
+      response.ok &&
+      response.data?.result.success !== false &&
+      (intent === 'cancel' || intent === 'supplement')
+    ) {
+      const scope = redactionScope(ctx);
+      for (const turn of redactions.questions.values()) {
+        if (turn.scope === scope && turn.turnId === response.request_id) {
+          finishRedaction(redactions, turn);
+          break;
+        }
+      }
+    }
+    sendJson(res, 200, response);
     return;
   }
   if (route === 'playground') {
@@ -496,13 +581,18 @@ async function handle(
       lease,
       heartbeatMs,
       lifecycle,
-      redact,
+      redact && {
+        store: redactions,
+        turn: { scope: redactionScope(ctx), turnId: ctx.requestId, redact },
+      },
     );
     return;
   }
   const body = parseChatRequest(json);
   if (typeof body.request_id === 'string') {
     const resumed = { ...ctx, requestId: body.request_id };
+    // Snapshot before the callback, which may settle the original execution.
+    const turn = redactions.questions.get(redactionKey(redactionScope(ctx), body.request_id));
     await serveChat(
       res,
       resumed,
@@ -510,6 +600,7 @@ async function handle(
       undefined,
       heartbeatMs,
       lifecycle,
+      turn && { store: redactions, turn },
     );
   } else {
     const lease = app.acquireSlot();
