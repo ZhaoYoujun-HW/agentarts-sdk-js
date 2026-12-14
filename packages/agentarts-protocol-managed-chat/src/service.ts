@@ -41,6 +41,8 @@ export interface ManagedChatHttpOptions extends ManagedChatCallbacks {
   maxRequests?: number;
   /** Time between idle chat heartbeats in milliseconds. Defaults to 10 seconds. */
   heartbeatMs?: number;
+  /** Time to answer a protected Playground question without an executionDone promise. Defaults to 5 minutes. */
+  playgroundQuestionTimeoutMs?: number;
   /**
    * Trust the upstream managed gateway to have already authenticated the caller.
    *
@@ -125,33 +127,91 @@ interface TurnRedaction {
   scope: string;
   turnId: string;
   redact: (text: string) => string;
-  pendingKey?: string;
+  pending?: PendingQuestion;
+  hasExecutionDone?: boolean;
   finished?: boolean;
 }
 
-interface PendingRedactions {
-  questions: Map<string, TurnRedaction>;
-  limit: number;
+interface PendingQuestion {
+  id: string;
+  adapterId: string;
+  turn: TurnRedaction;
+  cancel: () => void;
+  answerable: boolean;
+  expiresAt?: number;
+  timer?: NodeJS.Timeout;
 }
+
+interface PendingRedactions {
+  questions: Map<string, PendingQuestion>;
+  limit: number;
+  timeoutMs: number;
+}
+
+const playgroundQuestionId = /^playground-question-[a-f0-9-]{36}$/;
 
 function redactionScope({ principal, sessionId }: ManagedChatContext): string {
   return JSON.stringify([principal.tenantId, principal.subject, sessionId]);
 }
 
-function redactionKey(scope: string, questionId: string): string {
-  return JSON.stringify([scope, questionId]);
-}
-
-function forgetPendingRedaction(store: PendingRedactions, turn: TurnRedaction) {
-  if (turn.pendingKey !== undefined && store.questions.get(turn.pendingKey) === turn) {
-    store.questions.delete(turn.pendingKey);
-  }
-  turn.pendingKey = undefined;
+function forgetPendingQuestion(store: PendingRedactions, question: PendingQuestion) {
+  clearTimeout(question.timer);
+  store.questions.delete(question.id);
+  if (question.turn.pending === question) question.turn.pending = undefined;
 }
 
 function finishRedaction(store: PendingRedactions, turn: TurnRedaction) {
   turn.finished = true;
-  forgetPendingRedaction(store, turn);
+  if (turn.pending) forgetPendingQuestion(store, turn.pending);
+}
+
+function expireQuestion(store: PendingRedactions, question: PendingQuestion) {
+  if (store.questions.get(question.id) !== question) return;
+  finishRedaction(store, question.turn);
+  question.cancel();
+}
+
+function expireDueQuestion(store: PendingRedactions, question: PendingQuestion): boolean {
+  if (question.expiresAt === undefined || question.expiresAt > Date.now()) return false;
+  expireQuestion(store, question);
+  return true;
+}
+
+function publishQuestion(
+  store: PendingRedactions,
+  turn: TurnRedaction,
+  adapterId: string,
+  cancel: () => void,
+  answerable: boolean,
+): string {
+  if (turn.pending && expireDueQuestion(store, turn.pending)) {
+    throw new Error('Playground question has expired');
+  }
+  if (turn.pending?.adapterId === adapterId) {
+    turn.pending.answerable ||= answerable;
+    return turn.pending.id;
+  }
+  if (turn.pending) forgetPendingQuestion(store, turn.pending);
+  if (store.questions.size >= store.limit) {
+    for (const question of store.questions.values()) expireDueQuestion(store, question);
+  }
+  if (turn.finished || store.questions.size >= store.limit) {
+    throw new Error('Cannot retain the Playground question redactor');
+  }
+  const question: PendingQuestion = {
+    id: `playground-question-${randomUUID()}`,
+    adapterId,
+    turn,
+    cancel,
+    answerable,
+  };
+  if (!turn.hasExecutionDone) {
+    question.expiresAt = Date.now() + store.timeoutMs;
+    question.timer = setTimeout(() => expireQuestion(store, question), store.timeoutMs).unref();
+  }
+  store.questions.set(question.id, question);
+  turn.pending = question;
+  return question.id;
 }
 
 interface ChatLifecycle {
@@ -167,7 +227,7 @@ async function serveChat(
   lease: SlotLease | undefined,
   heartbeatMs: number,
   lifecycle: ChatLifecycle,
-  redaction?: { store: PendingRedactions; turn: TurnRedaction },
+  redaction?: { store: PendingRedactions; turn: TurnRedaction; answer?: PendingQuestion },
 ): Promise<void> {
   const { transportSignal } = lifecycle;
   let outputContext = ctx;
@@ -180,7 +240,7 @@ async function serveChat(
     .then((source) => {
       accepted = true;
       // A rejected answer leaves the original question available for retry.
-      if (redaction) forgetPendingRedaction(redaction.store, redaction.turn);
+      if (redaction?.answer) forgetPendingQuestion(redaction.store, redaction.answer);
       if (!('events' in source)) {
         return source[Symbol.asyncIterator]();
       }
@@ -194,6 +254,7 @@ async function serveChat(
         lifecycle.keepExecution(lease ? done.then(lease.release, lease.release) : done);
         streamLease = undefined;
         if (redaction && lease) {
+          redaction.turn.hasExecutionDone = true;
           const finish = () => finishRedaction(redaction.store, redaction.turn);
           void done.then(finish, finish);
         }
@@ -214,7 +275,8 @@ async function serveChat(
 
   try {
     const iterator = await whileConnected(opened, transportSignal);
-    const { sessionId, requestId } = outputContext;
+    const { sessionId, requestId: adapterRequestId } = outputContext;
+    const requestId = redaction?.answer ? redaction.turn.turnId : adapterRequestId;
     const correlation = { session_id: sessionId, request_id: requestId };
     heartbeat = setInterval(() => {
       if (
@@ -232,15 +294,20 @@ async function serveChat(
       const item = await whileConnected(pendingNext, transportSignal);
       if (item.done) throw new Error('Managed Chat stream ended before a terminal event');
       const frame = validateChatEvent(item.value, outputContext);
-      if (redaction && frame.event === 'chat.ask_user_question') {
-        const { store, turn } = redaction;
-        const key = redactionKey(turn.scope, frame.data.request_id);
-        if (turn.finished || store.questions.has(key) || store.questions.size >= store.limit) {
-          throw new Error('Cannot retain the Playground question redactor');
-        }
-        // Publish the redactor before the client can submit the answer.
-        store.questions.set(key, turn);
-        turn.pendingKey = key;
+      if (frame.id === adapterRequestId) frame.id = requestId;
+      if (
+        redaction &&
+        (frame.event === 'chat.ask_user_question' || frame.event === 'chat.invocation_paused')
+      ) {
+        frame.data.request_id = publishQuestion(
+          redaction.store,
+          redaction.turn,
+          frame.data.request_id,
+          lifecycle.cancelExecution,
+          frame.event === 'chat.ask_user_question',
+        );
+      } else if ('request_id' in frame.data && frame.data.request_id === adapterRequestId) {
+        frame.data.request_id = requestId;
       }
       await sendFrame(res, frame, transportSignal, redaction?.turn.redact);
       awaitingAnswer = frame.event === 'chat.ask_user_question';
@@ -254,7 +321,8 @@ async function serveChat(
     // keeping the transport available to deliver the JSON or SSE error.
     if (accepted) lifecycle.cancelExecution();
     if (!res.headersSent || transportSignal.aborted || res.destroyed) throw error;
-    const { sessionId, requestId } = outputContext;
+    const { sessionId } = outputContext;
+    const requestId = redaction?.answer ? redaction.turn.turnId : outputContext.requestId;
     await sendFrame(
       res,
       {
@@ -353,6 +421,11 @@ export function mountManagedChatHttp(
   const redactions: PendingRedactions = {
     questions: new Map(),
     limit: app.maxConcurrency + maxRequests,
+    timeoutMs: boundedInteger(
+      options.playgroundQuestionTimeoutMs ?? 300_000,
+      'Playground question timeout',
+      2147483647,
+    ),
   };
   const registrations: ProtocolRegistration[] = [];
   try {
@@ -479,7 +552,10 @@ export function mountManagedChatHttp(
           },
           async shutdown() {
             closing = true;
-            if (route === 'playground') redactions.questions.clear();
+            if (route === 'playground') {
+              for (const question of redactions.questions.values())
+                expireQuestion(redactions, question);
+            }
             for (const stop of active.values()) stop();
             for (const cancel of work.values()) cancel();
             // Settling an opener can register its detached execution and iterator cleanup.
@@ -559,7 +635,7 @@ async function handle(
       (intent === 'cancel' || intent === 'supplement')
     ) {
       const scope = redactionScope(ctx);
-      for (const turn of redactions.questions.values()) {
+      for (const { turn } of redactions.questions.values()) {
         if (turn.scope === scope && turn.turnId === response.request_id) {
           finishRedaction(redactions, turn);
           break;
@@ -590,17 +666,28 @@ async function handle(
   }
   const body = parseChatRequest(json);
   if (typeof body.request_id === 'string') {
-    const resumed = { ...ctx, requestId: body.request_id };
     // Snapshot before the callback, which may settle the original execution.
-    const turn = redactions.questions.get(redactionKey(redactionScope(ctx), body.request_id));
+    const answer = redactions.questions.get(body.request_id);
+    if (
+      callbacks.startPlayground !== undefined &&
+      playgroundQuestionId.test(body.request_id) &&
+      (!answer ||
+        answer.turn.scope !== redactionScope(ctx) ||
+        expireDueQuestion(redactions, answer) ||
+        !answer.answerable)
+    ) {
+      throw new ProtocolHttpError(404, 'QUESTION_NOT_FOUND', 'Question not found');
+    }
+    const requestId = answer?.adapterId ?? body.request_id;
+    const resumed = { ...ctx, requestId };
     await serveChat(
       res,
       resumed,
-      () => callbacks.answerQuestion(body, resumed),
+      () => callbacks.answerQuestion({ ...body, request_id: requestId }, resumed),
       undefined,
       heartbeatMs,
       lifecycle,
-      turn && { store: redactions, turn },
+      answer && { store: redactions, turn: answer.turn, answer },
     );
   } else {
     const lease = app.acquireSlot();

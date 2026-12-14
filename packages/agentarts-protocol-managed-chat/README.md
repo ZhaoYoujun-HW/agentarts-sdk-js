@@ -41,7 +41,8 @@ mountManagedChatHttp(app, { ...callbacks, authenticate, trustedGateway: true });
 - `startChat` 使用 `ctx.requestId` 标识新轮次。普通流返回异步事件迭代器。执行会在反问期间继续占用资源时，返回 `{ events, executionDone }`，其中 `executionDone` 在 DSH 轮次结束且清理完成后结算。SDK 据此持有执行名额。
 - `startPlayground(body, ctx)` 与 `startChat` 共用执行名额和事件格式。Adapter 接收本轮的模型配置、OBS 技能下载地址、MCP 网关、浏览器及代码解释器配置，按 `credential_provider_name` 引用出站身份。技能下载地址可能带临时签名，写日志、事件和历史时请避免记录。调试中发出反问后，通过原有的 `answerQuestion` 恢复原轮次及其配置。
 - 发出 `chat.ask_user_question` 后，SDK 结束当前 SSE，原轮次可以继续等待。同一轮可多次反问。Adapter 为每次反问分配独立的 `data.request_id`；同一事件里的一组问题共用这个 ID。SSE 外层 `id`（如提供）始终标识原轮次。
-- 客户端在 `answerQuestion` 的请求体中回传该问题的 `request_id` 和 `source`。回调进入时 `ctx.requestId` 等于传入的问题 ID。Adapter 按已验证身份、会话和问题查找待答记录，核对来源及选项，原子地消费有效答案，再返回 `{ turnId, events }`。其中 `turnId` 来自这条记录，供 SDK 关联新 SSE 的心跳、错误和最终事件。既有单次审批 Adapter 使用相同 ID 标识轮次和问题时，仍可直接返回事件迭代器。
+- 客户端在续答请求体中回传 SSE 中的问题 `request_id` 和 `source`。需要保留签名脱敏的 Playground 问题由 SDK 发放对外 ID，并在调用 `answerQuestion` 前恢复 Adapter 原来的问题 ID。回调的 `ctx.requestId` 与回调请求体的 `request_id` 一致。Adapter 按已验证身份、会话和问题查找待答记录，核对来源及选项，原子地消费有效答案，再返回 `{ turnId, events }`。其中 `turnId` 来自这条记录，供 SDK 关联新 SSE 的心跳、错误和最终事件。既有单次审批 Adapter 使用相同 ID 标识轮次和问题时，仍可直接返回事件迭代器。
+- 需要保留签名脱敏的 Playground 问题随 `executionDone` 失效。回调直接返回事件迭代器时，等待期限由 `playgroundQuestionTimeoutMs` 控制，默认为 5 分钟。到期后 SDK 通知 Adapter 取消等待，过期 ID 的续答返回 HTTP 404。
 - Adapter 应监听本次启动或恢复回调的 `ctx.signal`。客户端断连、SDK 检测到已受理的事件流故障，或协议卸载时，该信号通知 Adapter 清理相应执行。正常发出反问时信号仍有效。卸载会等待迭代器清理和已登记的 `executionDone` 结算；Adapter 在收到取消后应确保这些清理能完成。
 - `interrupt` 将控制指令交给 DSH，并返回受控轮次的 ID 和实际执行结果。回执可以省略 `data`。提供 `data.result` 时，它的 `intent` 必须与本次请求一致（省略请求体时为 `cancel`），否则 SDK 返回 HTTP 500。Adapter 将 DSH 的变化送入原事件流。暂停和恢复保持原连接，SDK 在空闲时每 10 秒发送 `keepalive`。取消和补充成功后，原流通过 `chat.interrupt_result` 收尾。控制和回答可在新轮次名额占满时进入。
 - 查找待答记录等业务校验应在普通 `async` 回调中先完成，再返回事件源。此阶段抛出 `ProtocolHttpError`（从 SDK 的 `/sdk/runtime` 导入）会返回相应的 HTTP 状态及 `{ code, message }`，即使查找时间超过心跳间隔。SDK 在取得迭代器后启动心跳；`async function*` 的函数体要到首次读取才执行。SSE 开始后的执行错误以 `chat.error` 收尾。

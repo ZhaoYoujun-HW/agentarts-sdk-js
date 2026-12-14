@@ -1,6 +1,6 @@
 import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { AgentArtsRuntimeApp, ProtocolHttpError } from '@huaweicloud/agentarts-sdk/sdk/runtime';
 import {
   mountManagedChatHttp,
@@ -46,6 +46,17 @@ async function serve(callbacks: Partial<ManagedChatHttpOptions> = {}) {
 
 async function* one(event: ManagedChatCallbackEvent) {
   yield event;
+}
+
+async function readQuestion(response: Response) {
+  expect(response.status).toBe(200);
+  const wire = await response.text();
+  const question = wire.match(/^event: chat\.ask_user_question\ndata: (.+)$/m);
+  expect(question).not.toBeNull();
+  const requestId: string = JSON.parse(question![1]!).request_id;
+  const paused = wire.match(/^event: chat\.invocation_paused\ndata: (.+)$/m);
+  if (paused) expect(JSON.parse(paused[1]!).request_id).toBe(requestId);
+  return requestId;
 }
 
 it.each([
@@ -186,19 +197,10 @@ it('redacts a resumed Playground error across approvals and releases the redacto
       return { events: ask(question), executionDone };
     },
     answerQuestion(body, ctx) {
-      // Return an independent diagnostic containing the same synthetic text to
-      // check that another execution cannot inherit this turn's redactor.
-      if (ctx.principal.subject !== 'caller' || ctx.sessionId !== 'session' || !question) {
-        return one({
-          event: 'chat.error',
-          data: {
-            request_id: ctx.requestId,
-            session_id: ctx.sessionId,
-            error: `Independent diagnostic ${decodedSignature}`,
-          },
-        });
-      }
+      expect(ctx.principal.subject).toBe('caller');
+      expect(ctx.sessionId).toBe('session');
       expect(body.request_id).toBe(question);
+      expect(ctx.requestId).toBe(question);
       if (body.source !== source) {
         throw new ProtocolHttpError(404, 'QUESTION_NOT_FOUND', 'Question not found');
       }
@@ -230,35 +232,119 @@ it('redacts a resumed Playground error across approvals and releases the redacto
       query: 'Run with a signed skill URL',
       skills: [{ obs: { name: 'review', obs_url: url } }],
     });
-    expect(await first.text()).toContain('"request_id":"approval-1"');
+    const firstId = await readQuestion(first);
+    expect(firstId).not.toBe('approval-1');
     const otherScopes: Record<string, string>[] = [
       { authorization: 'Bearer other' },
       { 'x-hw-agentarts-session-id': 'other-session' },
     ];
     for (const headers of otherScopes) {
-      const unrelated = await answer('approval-1', headers);
-      expect(await unrelated.text()).toContain(decodedSignature);
+      const unrelated = await answer(firstId, headers);
+      expect(unrelated.status).toBe(404);
+      await unrelated.text();
     }
-    const second = await answer('approval-1');
-    expect(await second.text()).toContain('"request_id":"approval-2"');
+    const secondId = await readQuestion(await answer(firstId));
+    expect(secondId).not.toBe(firstId);
     const invalid = await host.post('completions', {
-      request_id: 'approval-2',
+      request_id: secondId,
       source: 'confirm_interrupt',
       status: 'skipped',
     });
     expect(invalid.status).toBe(404);
     await invalid.text();
-    const final = await answer('approval-2');
+    const final = await answer(secondId);
     expect(final.status).toBe(200);
     const wire = await final.text();
     expect(wire).toContain(`id: ${turnId}\nevent: chat.error`);
     expect(wire).toContain('Skill download failed: [REDACTED], raw=[REDACTED], decoded=[REDACTED]');
     expect(wire).not.toContain(rawSignature);
     expect(wire).not.toContain(decodedSignature);
-    const replay = await answer('approval-2');
-    expect(await replay.text()).toContain(decodedSignature);
+    const replay = await answer(secondId);
+    expect(replay.status).toBe(404);
+    await replay.text();
   } finally {
     finish();
+    await host.close();
+  }
+});
+
+it('releases expired approvals from plain Playground streams and refuses late answers', async () => {
+  const timeoutMs = 60_000;
+  let now = Date.now();
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const signedUrl = 'https://obs.example.test/review.zip?Signature=expiry-fixture';
+  const signals = new Map<string, AbortSignal>();
+  const answerQuestion: NonNullable<ManagedChatHttpOptions['answerQuestion']> = vi.fn(
+    (_body, ctx) =>
+      one({
+        event: 'chat.error',
+        data: {
+          session_id: ctx.sessionId,
+          request_id: ctx.requestId,
+          error: `Failed: ${signedUrl}`,
+        },
+      }),
+  );
+  const host = await serve({
+    maxRequests: 1,
+    playgroundQuestionTimeoutMs: timeoutMs,
+    async *startPlayground(_body, ctx) {
+      signals.set(ctx.sessionId, ctx.signal);
+      const correlation = { session_id: ctx.sessionId, request_id: 'adapter-question' };
+      yield {
+        id: ctx.requestId,
+        event: 'chat.invocation_paused',
+        data: { ...correlation, awaiting_user_input: true },
+      };
+      yield {
+        id: ctx.requestId,
+        event: 'chat.ask_user_question',
+        data: {
+          ...correlation,
+          source: 'permission_interrupt',
+          questions: [{ question: 'Continue?' }],
+        },
+      };
+    },
+    answerQuestion,
+  });
+  const start = async (session: string) =>
+    readQuestion(
+      await host.post(
+        'playground',
+        { query: 'Continue?', skills: [{ obs: { name: 'review', obs_url: signedUrl } }] },
+        { 'x-hw-agentarts-session-id': session },
+      ),
+    );
+  const answer = (session: string, requestId: string) =>
+    host.post(
+      'completions',
+      { request_id: requestId, status: 'skipped', source: 'permission_interrupt' },
+      { 'x-hw-agentarts-session-id': session },
+    );
+  try {
+    const first = await start('abandoned-1');
+    const second = await start('abandoned-2');
+    now += timeoutMs + 1;
+    const fresh = await start('fresh');
+    for (const [session, requestId] of [
+      ['abandoned-1', first],
+      ['abandoned-2', second],
+    ] as const) {
+      expect(signals.get(session)?.aborted).toBe(true);
+      const late = await answer(session, requestId);
+      expect(late.status).toBe(404);
+      await late.text();
+    }
+    expect(answerQuestion).not.toHaveBeenCalled();
+    const active = await answer('fresh', fresh);
+    expect(active.status).toBe(200);
+    expect(await active.text()).toContain('Failed: [REDACTED]');
+    expect(answerQuestion).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ request_id: 'adapter-question' }),
+      expect.objectContaining({ requestId: 'adapter-question', sessionId: 'fresh' }),
+    );
+  } finally {
     await host.close();
   }
 });
