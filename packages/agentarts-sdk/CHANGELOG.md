@@ -1,5 +1,15 @@
 # @huaweicloud/agentarts-sdk
 
+## 0.0.12
+
+### Patch Changes
+
+- b65d171: Support per-turn Playground configuration through `RuntimeClient.invokeChatPlayground`, the `runtime invoke-chat-playground` command, and the optional `startPlayground` server callback.
+
+  Send a nonempty query with optional model settings, OBS-hosted skills, MCP gateways, browser tools and code interpreters. Model and tool credentials are referenced by outbound identity name.
+
+- 16cc867: Fix FileProtocolStorage reads and recovery for values at the JSON node or depth limit by accounting for the storage envelope separately.
+
 ## 0.0.11
 
 ### Patch Changes

@@ -1,5 +1,13 @@
 # @huaweicloud/agentarts-protocol-agui
 
+## 0.0.12
+
+### Patch Changes
+
+- Updated dependencies [b65d171]
+- Updated dependencies [16cc867]
+  - @huaweicloud/agentarts-sdk@0.0.12
+
 ## 0.0.11
 
 ### Patch Changes
