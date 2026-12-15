@@ -41,7 +41,7 @@ export interface ManagedChatHttpOptions extends ManagedChatCallbacks {
   maxRequests?: number;
   /** Time between idle chat heartbeats in milliseconds. Defaults to 10 seconds. */
   heartbeatMs?: number;
-  /** Time to answer a protected Playground question without an executionDone promise. Defaults to 5 minutes. */
+  /** Answer timeout without executionDone when Playground is mounted. Defaults to 5 minutes. */
   playgroundQuestionTimeoutMs?: number;
   /**
    * Trust the upstream managed gateway to have already authenticated the caller.
@@ -123,10 +123,10 @@ function endsChat(frame: ManagedAgentChatEvent): boolean {
 type ChatSource =
   AsyncIterable<ManagedChatCallbackEvent> | ManagedChatExecution | ManagedChatResumedStream;
 
-interface TurnRedaction {
+interface TrackedTurn {
   scope: string;
   turnId: string;
-  redact: (text: string) => string;
+  redact?: (text: string) => string;
   pending?: PendingQuestion;
   hasExecutionDone?: boolean;
   finished?: boolean;
@@ -135,57 +135,67 @@ interface TurnRedaction {
 interface PendingQuestion {
   id: string;
   adapterId: string;
-  turn: TurnRedaction;
+  adapterKey: string;
+  aliasKey?: string;
+  turn: TrackedTurn;
   cancel: () => void;
   answerable: boolean;
   expiresAt?: number;
   timer?: NodeJS.Timeout;
 }
 
-interface PendingRedactions {
+interface QuestionRegistry {
   questions: Map<string, PendingQuestion>;
+  aliases: Map<string, PendingQuestion>;
   limit: number;
   timeoutMs: number;
 }
 
-const playgroundQuestionId = /^playground-question-[a-f0-9-]{36}$/;
-
-function redactionScope({ principal, sessionId }: ManagedChatContext): string {
+function questionScope({ principal, sessionId }: ManagedChatContext): string {
   return JSON.stringify([principal.tenantId, principal.subject, sessionId]);
 }
 
-function forgetPendingQuestion(store: PendingRedactions, question: PendingQuestion) {
+function questionKey(scope: string, id: string): string {
+  return JSON.stringify([scope, id]);
+}
+
+function forgetPendingQuestion(store: QuestionRegistry, question: PendingQuestion) {
   clearTimeout(question.timer);
-  store.questions.delete(question.id);
+  if (store.questions.get(question.adapterKey) === question) {
+    store.questions.delete(question.adapterKey);
+  }
+  if (question.aliasKey && store.aliases.get(question.aliasKey) === question) {
+    store.aliases.delete(question.aliasKey);
+  }
   if (question.turn.pending === question) question.turn.pending = undefined;
 }
 
-function finishRedaction(store: PendingRedactions, turn: TurnRedaction) {
+function finishTrackedTurn(store: QuestionRegistry, turn: TrackedTurn) {
   turn.finished = true;
   if (turn.pending) forgetPendingQuestion(store, turn.pending);
 }
 
-function expireQuestion(store: PendingRedactions, question: PendingQuestion) {
-  if (store.questions.get(question.id) !== question) return;
-  finishRedaction(store, question.turn);
+function expireQuestion(store: QuestionRegistry, question: PendingQuestion) {
+  if (store.questions.get(question.adapterKey) !== question) return;
+  finishTrackedTurn(store, question.turn);
   question.cancel();
 }
 
-function expireDueQuestion(store: PendingRedactions, question: PendingQuestion): boolean {
+function expireDueQuestion(store: QuestionRegistry, question: PendingQuestion): boolean {
   if (question.expiresAt === undefined || question.expiresAt > Date.now()) return false;
   expireQuestion(store, question);
   return true;
 }
 
 function publishQuestion(
-  store: PendingRedactions,
-  turn: TurnRedaction,
+  store: QuestionRegistry,
+  turn: TrackedTurn,
   adapterId: string,
   cancel: () => void,
   answerable: boolean,
 ): string {
   if (turn.pending && expireDueQuestion(store, turn.pending)) {
-    throw new Error('Playground question has expired');
+    throw new Error('Managed Chat question has expired');
   }
   if (turn.pending?.adapterId === adapterId) {
     turn.pending.answerable ||= answerable;
@@ -196,11 +206,22 @@ function publishQuestion(
     for (const question of store.questions.values()) expireDueQuestion(store, question);
   }
   if (turn.finished || store.questions.size >= store.limit) {
-    throw new Error('Cannot retain the Playground question redactor');
+    throw new Error('Cannot retain the Managed Chat question');
+  }
+  const id = turn.redact ? `playground-question-${randomUUID()}` : adapterId;
+  const adapterKey = questionKey(turn.scope, adapterId);
+  const aliasKey = id === adapterId ? undefined : questionKey(turn.scope, id);
+  for (const key of aliasKey ? [adapterKey, aliasKey] : [adapterKey]) {
+    const existing = store.questions.get(key) ?? store.aliases.get(key);
+    if (existing && !expireDueQuestion(store, existing)) {
+      throw new Error('Duplicate Managed Chat question ID');
+    }
   }
   const question: PendingQuestion = {
-    id: `playground-question-${randomUUID()}`,
+    id,
     adapterId,
+    adapterKey,
+    aliasKey,
     turn,
     cancel,
     answerable,
@@ -209,7 +230,8 @@ function publishQuestion(
     question.expiresAt = Date.now() + store.timeoutMs;
     question.timer = setTimeout(() => expireQuestion(store, question), store.timeoutMs).unref();
   }
-  store.questions.set(question.id, question);
+  store.questions.set(adapterKey, question);
+  if (aliasKey) store.aliases.set(aliasKey, question);
   turn.pending = question;
   return question.id;
 }
@@ -227,7 +249,7 @@ async function serveChat(
   lease: SlotLease | undefined,
   heartbeatMs: number,
   lifecycle: ChatLifecycle,
-  redaction?: { store: PendingRedactions; turn: TurnRedaction; answer?: PendingQuestion },
+  tracking?: { store: QuestionRegistry; turn: TrackedTurn; answer?: PendingQuestion },
 ): Promise<void> {
   const { transportSignal } = lifecycle;
   let outputContext = ctx;
@@ -240,7 +262,7 @@ async function serveChat(
     .then((source) => {
       accepted = true;
       // A rejected answer leaves the original question available for retry.
-      if (redaction?.answer) forgetPendingQuestion(redaction.store, redaction.answer);
+      if (tracking?.answer) forgetPendingQuestion(tracking.store, tracking.answer);
       if (!('events' in source)) {
         return source[Symbol.asyncIterator]();
       }
@@ -253,17 +275,17 @@ async function serveChat(
         const done = source.executionDone;
         lifecycle.keepExecution(lease ? done.then(lease.release, lease.release) : done);
         streamLease = undefined;
-        if (redaction && lease) {
-          redaction.turn.hasExecutionDone = true;
-          const finish = () => finishRedaction(redaction.store, redaction.turn);
+        if (tracking && lease) {
+          tracking.turn.hasExecutionDone = true;
+          const finish = () => finishTrackedTurn(tracking.store, tracking.turn);
           void done.then(finish, finish);
         }
       }
       if (!lease && 'turnId' in source) {
         // The Adapter resolved the question ID to its owning turn.
         const requestId = validateResumedTurnId(source.turnId);
-        if (redaction && requestId !== redaction.turn.turnId) {
-          throw new Error('Playground answer returned a different turn');
+        if (tracking && requestId !== tracking.turn.turnId) {
+          throw new Error('Managed Chat answer returned a different turn');
         }
         outputContext = { ...ctx, requestId };
       }
@@ -276,7 +298,8 @@ async function serveChat(
   try {
     const iterator = await whileConnected(opened, transportSignal);
     const { sessionId, requestId: adapterRequestId } = outputContext;
-    const requestId = redaction?.answer ? redaction.turn.turnId : adapterRequestId;
+    const requestId =
+      tracking?.answer && tracking.turn.redact ? tracking.turn.turnId : adapterRequestId;
     const correlation = { session_id: sessionId, request_id: requestId };
     heartbeat = setInterval(() => {
       if (
@@ -296,12 +319,12 @@ async function serveChat(
       const frame = validateChatEvent(item.value, outputContext);
       if (frame.id === adapterRequestId) frame.id = requestId;
       if (
-        redaction &&
+        tracking &&
         (frame.event === 'chat.ask_user_question' || frame.event === 'chat.invocation_paused')
       ) {
         frame.data.request_id = publishQuestion(
-          redaction.store,
-          redaction.turn,
+          tracking.store,
+          tracking.turn,
           frame.data.request_id,
           lifecycle.cancelExecution,
           frame.event === 'chat.ask_user_question',
@@ -309,7 +332,7 @@ async function serveChat(
       } else if ('request_id' in frame.data && frame.data.request_id === adapterRequestId) {
         frame.data.request_id = requestId;
       }
-      await sendFrame(res, frame, transportSignal, redaction?.turn.redact);
+      await sendFrame(res, frame, transportSignal, tracking?.turn.redact);
       awaitingAnswer = frame.event === 'chat.ask_user_question';
       if (endsChat(frame)) break;
       heartbeat.refresh();
@@ -322,7 +345,8 @@ async function serveChat(
     if (accepted) lifecycle.cancelExecution();
     if (!res.headersSent || transportSignal.aborted || res.destroyed) throw error;
     const { sessionId } = outputContext;
-    const requestId = redaction?.answer ? redaction.turn.turnId : outputContext.requestId;
+    const requestId =
+      tracking?.answer && tracking.turn.redact ? tracking.turn.turnId : outputContext.requestId;
     await sendFrame(
       res,
       {
@@ -340,8 +364,8 @@ async function serveChat(
     res.end();
   } finally {
     clearInterval(heartbeat);
-    if (redaction && accepted && (!awaitingAnswer || transportSignal.aborted)) {
-      finishRedaction(redaction.store, redaction.turn);
+    if (tracking && accepted && (!awaitingAnswer || transportSignal.aborted)) {
+      finishTrackedTurn(tracking.store, tracking.turn);
     }
     // On ask/final the transport detaches without aborting ctx.signal. The adapter
     // owns the durable execution and distinguishes this case from a disconnected client.
@@ -418,15 +442,18 @@ export function mountManagedChatHttp(
   }
   const maxRequests = boundedInteger(options.maxRequests ?? 64, 'maxRequests');
   const heartbeatMs = boundedInteger(options.heartbeatMs ?? 10000, 'heartbeatMs', 2147483647);
-  const redactions: PendingRedactions = {
-    questions: new Map(),
-    limit: app.maxConcurrency + maxRequests,
-    timeoutMs: boundedInteger(
-      options.playgroundQuestionTimeoutMs ?? 300_000,
-      'Playground question timeout',
-      2147483647,
-    ),
-  };
+  const registry: QuestionRegistry | undefined = routes.includes('playground')
+    ? {
+        questions: new Map(),
+        aliases: new Map(),
+        limit: app.maxConcurrency + maxRequests,
+        timeoutMs: boundedInteger(
+          options.playgroundQuestionTimeoutMs ?? 300_000,
+          'Playground question timeout',
+          2147483647,
+        ),
+      }
+    : undefined;
   const registrations: ProtocolRegistration[] = [];
   try {
     for (const route of routes) {
@@ -528,7 +555,7 @@ export function mountManagedChatHttp(
                 ctx,
                 heartbeatMs,
                 { transportSignal: transport.signal, cancelExecution, keepExecution },
-                redactions,
+                registry,
               );
             } catch (error) {
               if (res.destroyed || res.writableEnded || transport.signal.aborted) return;
@@ -552,9 +579,9 @@ export function mountManagedChatHttp(
           },
           async shutdown() {
             closing = true;
-            if (route === 'playground') {
-              for (const question of redactions.questions.values())
-                expireQuestion(redactions, question);
+            if (route === 'playground' && registry) {
+              for (const question of registry.questions.values())
+                expireQuestion(registry, question);
             }
             for (const stop of active.values()) stop();
             for (const cancel of work.values()) cancel();
@@ -585,7 +612,7 @@ async function handle(
   ctx: ManagedChatContext,
   heartbeatMs: number,
   lifecycle: ChatLifecycle,
-  redactions: PendingRedactions,
+  registry?: QuestionRegistry,
 ): Promise<void> {
   if (route === 'history') {
     const values = new URL(req.url!, 'http://localhost').searchParams.getAll('page_idx');
@@ -630,14 +657,15 @@ async function handle(
     );
     const response = validateInterruptResponse(result, intent);
     if (
+      registry &&
       response.ok &&
       response.data?.result.success !== false &&
       (intent === 'cancel' || intent === 'supplement')
     ) {
-      const scope = redactionScope(ctx);
-      for (const { turn } of redactions.questions.values()) {
+      const scope = questionScope(ctx);
+      for (const { turn } of registry.questions.values()) {
         if (turn.scope === scope && turn.turnId === response.request_id) {
-          finishRedaction(redactions, turn);
+          finishTrackedTurn(registry, turn);
           break;
         }
       }
@@ -657,26 +685,23 @@ async function handle(
       lease,
       heartbeatMs,
       lifecycle,
-      redact && {
-        store: redactions,
-        turn: { scope: redactionScope(ctx), turnId: ctx.requestId, redact },
+      registry && {
+        store: registry,
+        turn: { scope: questionScope(ctx), turnId: ctx.requestId, redact },
       },
     );
     return;
   }
   const body = parseChatRequest(json);
   if (typeof body.request_id === 'string') {
-    // Snapshot before the callback, which may settle the original execution.
-    const answer = redactions.questions.get(body.request_id);
-    if (
-      callbacks.startPlayground !== undefined &&
-      playgroundQuestionId.test(body.request_id) &&
-      (!answer ||
-        answer.turn.scope !== redactionScope(ctx) ||
-        expireDueQuestion(redactions, answer) ||
-        !answer.answerable)
-    ) {
-      throw new ProtocolHttpError(404, 'QUESTION_NOT_FOUND', 'Question not found');
+    let answer: PendingQuestion | undefined;
+    if (registry) {
+      const key = questionKey(questionScope(ctx), body.request_id);
+      // Resolve either issued ID before the callback, which may settle the original execution.
+      answer = registry.questions.get(key) ?? registry.aliases.get(key);
+      if (!answer || expireDueQuestion(registry, answer) || !answer.answerable) {
+        throw new ProtocolHttpError(404, 'QUESTION_NOT_FOUND', 'Question not found');
+      }
     }
     const requestId = answer?.adapterId ?? body.request_id;
     const resumed = { ...ctx, requestId };
@@ -687,10 +712,21 @@ async function handle(
       undefined,
       heartbeatMs,
       lifecycle,
-      answer && { store: redactions, turn: answer.turn, answer },
+      registry && answer && { store: registry, turn: answer.turn, answer },
     );
   } else {
     const lease = app.acquireSlot();
-    await serveChat(res, ctx, () => callbacks.startChat(body, ctx), lease, heartbeatMs, lifecycle);
+    await serveChat(
+      res,
+      ctx,
+      () => callbacks.startChat(body, ctx),
+      lease,
+      heartbeatMs,
+      lifecycle,
+      registry && {
+        store: registry,
+        turn: { scope: questionScope(ctx), turnId: ctx.requestId },
+      },
+    );
   }
 }

@@ -97,6 +97,62 @@ it('leaves the Playground route unregistered when the adapter omits startPlaygro
   }
 });
 
+it.each([false, true])(
+  'resumes an ordinary question ID with Playground enabled=%s',
+  async (enabled) => {
+    const requestId = 'playground-question-12345678-1234-4234-8234-123456789abc';
+    let turnId!: string;
+    const answerQuestion = vi.fn<ManagedChatHttpOptions['answerQuestion']>((body, ctx) => {
+      expect(body.request_id).toBe(requestId);
+      expect(ctx.requestId).toBe(requestId);
+      return {
+        turnId,
+        events: one({
+          id: turnId,
+          event: 'chat.final',
+          data: { request_id: turnId, session_id: ctx.sessionId, content: 'ordinary answer' },
+        }),
+      };
+    });
+    const host = await serve({
+      ...(enabled && {
+        startPlayground() {
+          throw new Error('Unexpected Playground start');
+        },
+      }),
+      startChat(_body, ctx) {
+        turnId = ctx.requestId;
+        return one({
+          id: turnId,
+          event: 'chat.ask_user_question',
+          data: {
+            request_id: requestId,
+            source: 'permission_interrupt',
+            questions: [{ question: 'Continue?' }],
+          },
+        });
+      },
+      answerQuestion,
+    });
+    try {
+      const issued = await readQuestion(
+        await host.post('completions', { query: 'Ordinary question' }),
+      );
+      expect(issued).toBe(requestId);
+      const resumed = await host.post('completions', {
+        request_id: issued,
+        source: 'permission_interrupt',
+        status: 'skipped',
+      });
+      expect(resumed.status).toBe(200);
+      expect(await resumed.text()).toContain('ordinary answer');
+      expect(answerQuestion).toHaveBeenCalledTimes(1);
+    } finally {
+      await host.close();
+    }
+  },
+);
+
 it('starts a configured Playground turn and resumes its execution through completions', async () => {
   let finish!: () => void;
   let turnId!: string;
@@ -239,9 +295,11 @@ it('redacts a resumed Playground error across approvals and releases the redacto
       { 'x-hw-agentarts-session-id': 'other-session' },
     ];
     for (const headers of otherScopes) {
-      const unrelated = await answer(firstId, headers);
-      expect(unrelated.status).toBe(404);
-      await unrelated.text();
+      for (const requestId of [firstId, 'approval-1']) {
+        const unrelated = await answer(requestId, headers);
+        expect(unrelated.status).toBe(404);
+        await unrelated.text();
+      }
     }
     const secondId = await readQuestion(await answer(firstId));
     expect(secondId).not.toBe(firstId);
@@ -252,16 +310,18 @@ it('redacts a resumed Playground error across approvals and releases the redacto
     });
     expect(invalid.status).toBe(404);
     await invalid.text();
-    const final = await answer(secondId);
+    const final = await answer('approval-2');
     expect(final.status).toBe(200);
     const wire = await final.text();
     expect(wire).toContain(`id: ${turnId}\nevent: chat.error`);
     expect(wire).toContain('Skill download failed: [REDACTED], raw=[REDACTED], decoded=[REDACTED]');
     expect(wire).not.toContain(rawSignature);
     expect(wire).not.toContain(decodedSignature);
-    const replay = await answer(secondId);
-    expect(replay.status).toBe(404);
-    await replay.text();
+    for (const requestId of [secondId, 'approval-2']) {
+      const replay = await answer(requestId);
+      expect(replay.status).toBe(404);
+      await replay.text();
+    }
   } finally {
     finish();
     await host.close();
@@ -332,9 +392,11 @@ it('releases expired approvals from plain Playground streams and refuses late an
       ['abandoned-2', second],
     ] as const) {
       expect(signals.get(session)?.aborted).toBe(true);
-      const late = await answer(session, requestId);
-      expect(late.status).toBe(404);
-      await late.text();
+      for (const id of [requestId, 'adapter-question']) {
+        const late = await answer(session, id);
+        expect(late.status).toBe(404);
+        await late.text();
+      }
     }
     expect(answerQuestion).not.toHaveBeenCalled();
     const active = await answer('fresh', fresh);
