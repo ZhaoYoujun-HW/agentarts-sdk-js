@@ -4,6 +4,8 @@
 [![Node.js](https://img.shields.io/badge/Node.js-20%2B-brightgreen.svg)](https://nodejs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.x-3178c6.svg)](https://www.typescriptlang.org/)
 
+> 最后更新：2026-12-17
+
 Build, deploy and manage AI agents with Huawei Cloud capabilities.
 
 > 本仓库是 [`agentarts-sdk-python`](https://github.com/huaweicloud/agentarts-sdk-python) 的 Node.js / TypeScript 移植，
