@@ -1,5 +1,13 @@
 # @huaweicloud/agentarts-protocol-managed-chat
 
+## 0.1.1
+
+### Patch Changes
+
+- 9a639c0: Expose forwarded headers to Playground start callbacks and allow applications to publish selected pre-stream Playground error codes with fixed public messages.
+- Updated dependencies [2c65e41]
+  - @huaweicloud/agentarts-sdk@0.0.13
+
 ## 0.1.0
 
 ### Minor Changes
