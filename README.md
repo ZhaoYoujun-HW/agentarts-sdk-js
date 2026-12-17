@@ -413,3 +413,7 @@ This project is licensed under the Apache 2.0 License - see the [LICENSE](LICENS
 - **Issues:** [GitHub Issues](https://github.com/huaweicloud/agentarts-sdk-js/issues)
 - **Documentation:** <https://support.huaweicloud.com/productdesc-agentarts/agentarts_03_0002.html>
 - **Email:** <hwagentartssdk@huawei.com>
+
+---
+
+最后更新：2026年12月17日
