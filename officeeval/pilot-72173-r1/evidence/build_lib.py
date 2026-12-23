@@ -435,6 +435,12 @@ def build_process_diagram(steps):
 def build_vml_textbox(text, w_cm, h_cm, x_pt, y_pt, dist_pt=7.2, font_pt=36, shape_id='dropcap1'):
     # returns a <w:pict> element to be placed in a run
     pict = etree.Element(w('pict'))
+    stype = etree.SubElement(pict, qn('v:shapetype'))
+    stype.set('id', '_x0000_t202'); stype.set('coordsize', '21600,21600')
+    stype.set(qn('o:spt'), '202'); stype.set('path', 'm,l,21600r21600,l21600,xe')
+    etree.SubElement(stype, qn('v:stroke')).set('joinstyle', 'miter')
+    vpath = etree.SubElement(stype, qn('v:path'))
+    vpath.set('gradientshapeok', 't'); vpath.set(qn('o:connecttype'), 'rect')
     shape = etree.SubElement(pict, qn('v:shape'))
     shape.set('id', shape_id)
     shape.set('type', '#_x0000_t202')
